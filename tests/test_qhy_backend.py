@@ -196,6 +196,36 @@ def test_connect_does_not_throttle_the_frame_rate(sdk):
     assert traffic == [0.0]
 
 
+def test_usb_traffic_set_with_the_stream_stopped_waits_for_the_stream(sdk):
+    """Changed between two live sessions it made the SDK return stale and
+    all-zero frames and corrupt its heap (QHY5III585M). While streaming it
+    is safe."""
+    cam = QhyCamera()
+    cam.connect(CAMERA)
+    sdk.reset_mock()
+    cam.set_param(Param.USB_TRAFFIC, 10.0)
+    assert sdk.set_param.call_args_list == []
+    assert cam.get_param(Param.USB_TRAFFIC) == 10.0  # what the camera is going to
+    cam.start_live()
+    assert [c.args[1:] for c in sdk.set_param.call_args_list] == [(ControlId.USBTRAFFIC, 10.0)]
+    order = [c[0] for c in sdk.method_calls]
+    assert order.index("begin_live") < order.index("set_param")
+    cam.set_param(Param.USB_TRAFFIC, 5.0)  # streaming: goes at once
+    assert sdk.set_param.call_args.args[1:] == (ControlId.USBTRAFFIC, 5.0)
+    cam.stop_live()
+    cam.start_live()
+    assert sdk.set_param.call_count == 2  # nothing was waiting: not written again
+
+
+def test_usb_traffic_that_the_camera_then_refuses_does_not_stop_the_stream(sdk):
+    cam = QhyCamera()
+    cam.connect(CAMERA)
+    cam.set_param(Param.USB_TRAFFIC, 10.0)
+    sdk.set_param.side_effect = QhyError("SetQHYCCDParam", QHYCCD_ERROR)
+    cam.start_live()
+    assert cam.is_live()
+
+
 def test_binning_keeps_the_region_chosen_at_connect(sdk):
     """Seen on a QHY5III585M: 2x2 on a 1920x1080 region switched to the whole
     sensor (1928x1090), and going back to 1x1 left it at full frame."""

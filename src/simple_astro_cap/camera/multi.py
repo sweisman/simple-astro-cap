@@ -279,6 +279,9 @@ class MultiCamera(CameraBase):
         with self._sdk():
             return self._active.get_param(param)
 
+    def usb_traffic_label(self) -> tuple[str, str]:
+        return self._active.usb_traffic_label() if self._active else super().usb_traffic_label()
+
     def capture_single(self) -> Frame:
         with self._sdk():
             return self._active.capture_single()

@@ -65,6 +65,7 @@ class QhyCamera(CameraBase):
         self._info: CameraInfo | None = None
         self._connected = False
         self._live = False
+        self._pending_traffic: float | None = None  # USB traffic to set once streaming
         self._frame_buf: ctypes.Array | None = None
         self._frame_seq = 0
         self._bit_depth = 8
@@ -256,6 +257,7 @@ class QhyCamera(CameraBase):
                 log.info("Set default %s: %.0f", name, val)
 
         self._connected = True
+        self._pending_traffic = None
         self._frame_seq = 0
         log.info("Connected to %s (%dx%d %dbit)", camera_id, ew, eh, self._bit_depth)
 
@@ -521,13 +523,29 @@ class QhyCamera(CameraBase):
         ctrl = _PARAM_MAP.get(param)
         if ctrl is None:
             raise ValueError(f"Unsupported parameter: {param}")
+        if ctrl == ControlId.USBTRAFFIC and not self._live:
+            # Changed with the stream stopped, between two live sessions, it
+            # made the SDK return stale and all-zero frames and corrupt its
+            # heap (QHY5III585M). Changed while streaming it is safe, so it
+            # waits for the stream.
+            self._require_connected()
+            self._pending_traffic = value
+            return
         self._set_ctrl(ctrl, value)
 
     def get_param(self, param: Param) -> float:
         ctrl = _PARAM_MAP.get(param)
         if ctrl is None:
             raise ValueError(f"Unsupported parameter: {param}")
+        if ctrl == ControlId.USBTRAFFIC and self._pending_traffic is not None:
+            self._require_connected()
+            return self._pending_traffic
         return self._get_ctrl(ctrl)
+
+    def usb_traffic_label(self) -> tuple[str, str]:
+        return ("USB traffic",
+                "Pause added to every frame: 0 is fastest. Raise it if the picture "
+                "runs behind or frames are lost")
 
     def capture_single(self) -> Frame:
         self._require_connected()
@@ -554,6 +572,12 @@ class QhyCamera(CameraBase):
         sdk.begin_live(self._handle)
         self._live = True
         log.info("Live streaming started")
+        if self._pending_traffic is not None:
+            value, self._pending_traffic = self._pending_traffic, None
+            try:
+                self._set_ctrl(ControlId.USBTRAFFIC, value)
+            except QhyError as e:
+                log.warning("USB traffic %g not applied: %s", value, e)
 
     def stop_live(self) -> None:
         if not self._live:

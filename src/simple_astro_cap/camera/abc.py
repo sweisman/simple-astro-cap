@@ -167,6 +167,11 @@ class CameraBase(ABC):
     def get_param(self, param: Param) -> float:
         """Get a generic parameter. Raises ValueError if unsupported."""
 
+    def usb_traffic_label(self) -> tuple[str, str]:
+        """What ``Param.USB_TRAFFIC`` is called on this camera, and a line on
+        which way is faster: the vendors' controls run in opposite directions."""
+        return "USB traffic", ""
+
     # --- Auto exposure / auto gain ---
 
     def supports_auto_exposure(self) -> bool:

@@ -70,10 +70,9 @@ def close_window(app, win) -> None:
     shiboken6.delete(bridge)  # parentless, so not covered by the window
 
 
-@pytest.fixture
-def window(tmp_path, monkeypatch):
-    """``(app, MainWindow, dialogs)``: simulator connected at 32x24, PNG output
-    under tmp_path, settings redirected, message boxes collected in ``dialogs``."""
+def open_window(tmp_path, monkeypatch, *, native_hdr: bool = True, bits: int = 8,
+                size: tuple[int, int] = (32, 24), connect: bool = True):
+    """A MainWindow on the simulator, connected; see the ``window`` fixture."""
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -91,19 +90,33 @@ def window(tmp_path, monkeypatch):
     # would block the test run for good.
     monkeypatch.setattr(QMessageBox, "question",
                         lambda *args, **kwargs: QMessageBox.StandardButton.No)
-    win = MainWindow(SimCamera())
+    win = MainWindow(SimCamera(native_hdr=native_hdr))
     win._recording_panel.output_dir_edit.setText(str(tmp_path / "captures"))
     win._recording_panel.format_combo.setCurrentText("PNG")
     panel = win._camera_panel
     panel.camera_combo.setCurrentIndex(1)
-    panel.resolution_combo.addItem("32x24 test", (32, 24))
+    panel.bit_depth_combo.setCurrentText(str(bits))
+    panel.resolution_combo.addItem("test size", size)
     panel.resolution_combo.setCurrentIndex(panel.resolution_combo.count() - 1)
-    win._on_connect()
-    yield app, win, dialogs
+    if connect:
+        win._on_connect()
+    return app, win, dialogs
+
+
+def shut_window(app, win) -> None:
     if win._recorder is not None:
         win._finish_recording()
         wait_for(app, lambda: win._recorder is None)
     close_window(app, win)
+
+
+@pytest.fixture
+def window(tmp_path, monkeypatch):
+    """``(app, MainWindow, dialogs)``: simulator connected at 32x24, PNG output
+    under tmp_path, settings redirected, message boxes collected in ``dialogs``."""
+    app, win, dialogs = open_window(tmp_path, monkeypatch)
+    yield app, win, dialogs
+    shut_window(app, win)
 
 
 @pytest.fixture

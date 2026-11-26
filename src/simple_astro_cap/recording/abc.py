@@ -206,6 +206,13 @@ class RecorderBase(FrameConsumer):
         return self._error
 
     @property
+    def sequence_span(self) -> tuple[int, int] | None:
+        """Sequence numbers of the first and last frame delivered, if any."""
+        if self._first_sequence < 0 or self._last_sequence < 0:
+            return None
+        return self._first_sequence, self._last_sequence
+
+    @property
     def frames_offered(self) -> int:
         """Total frames delivered to this recorder (before FPS gating)."""
         return self._frames_offered

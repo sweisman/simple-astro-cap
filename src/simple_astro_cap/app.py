@@ -40,7 +40,9 @@ def run(argv: list[str] | None = None) -> int:
         argv = sys.argv
 
     debug = "--debug" in argv or "-d" in argv
-    use_sim = "--sim" in argv
+    # --sim-no-hdr: a simulated camera without a sensor HDR mode, to try software HDR.
+    sim_no_hdr = "--sim-no-hdr" in argv
+    use_sim = "--sim" in argv or sim_no_hdr
 
     logging.basicConfig(
         level=logging.DEBUG if debug else logging.INFO,
@@ -53,7 +55,7 @@ def run(argv: list[str] | None = None) -> int:
 
     if use_sim:
         from simple_astro_cap.camera.sim.backend import SimCamera
-        camera = SimCamera()
+        camera = SimCamera(native_hdr=not sim_no_hdr)
     else:
         from simple_astro_cap.camera.multi import MultiCamera
         camera = MultiCamera()

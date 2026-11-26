@@ -7,7 +7,7 @@ import logging
 import math
 import os
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -32,7 +32,15 @@ class AppSettings:
     snap_sequence: int = 0
     session_sequence: int = 0
     battery_saver: bool = False
-    hdr: bool = False  # hardware HDR; applied on connect if the camera supports it
+    # Applied on connect in 16-bit mode: the sensor's HDR mode if the camera
+    # has one, software HDR (alternating gain and star_gain) if not.
+    hdr: bool = False
+    star_gain: float = 0.0  # 0: not chosen yet; the window suggests one on connect
+    # The camera's USB rate control, by camera model: the vendors' controls
+    # run in opposite directions (QHY 0 is fastest, ASI 100), so one camera's
+    # value means something else on another. A model not listed keeps the
+    # value its backend connects with.
+    usb_traffic: dict[str, float] = field(default_factory=dict)
     # RAM budget for frames waiting to be written while recording; absorbs
     # disk stalls. Overflowing it drops frames (counted, never silent).
     record_queue_mb: int = 1024
@@ -62,6 +70,12 @@ def _coerce(name: str, default: object, value: object) -> object:
               and math.isfinite(value))
         if ok:
             value = float(value)
+    elif isinstance(default, dict):  # name -> number
+        ok = isinstance(value, dict) and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+            for v in value.values())
+        if ok:
+            value = {str(k): float(v) for k, v in value.items()}
     else:
         ok = isinstance(value, str)
     if not ok or not _VALID.get(name, lambda v: True)(value):

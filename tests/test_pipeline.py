@@ -64,6 +64,55 @@ def test_slow_recorder_never_stalls_capture_and_overflow_is_counted():
     assert slow.seqs == sorted(slow.seqs)
 
 
+def test_a_stage_decides_which_frames_reach_the_view_and_the_recorder():
+    import dataclasses
+
+    class EveryThird:
+        """Passes on one frame in three, renumbered (as software HDR does)."""
+
+        def __init__(self):
+            self.made = 0
+
+        def process(self, frame):
+            if frame.sequence % 3:
+                return None
+            self.made += 1
+            return dataclasses.replace(frame, sequence=self.made)
+
+    cam = FakeCamera(total=30)
+    harness = SimpleHarness(cam)
+    inline, rec = Collect(), Collect()
+    harness.add_consumer(inline)
+    harness.add_consumer(rec, queued=True)
+    harness.set_stage(EveryThird())
+    harness.start()
+    assert cam.polls_done.wait(1.0)
+    harness.stop()
+    assert inline.seqs == list(range(1, 11))
+    assert rec.seqs == list(range(1, 11))
+    # Frames the stage holds back are still frames from a live camera.
+    assert harness.error is None
+
+
+def test_a_stage_that_fails_costs_one_frame_not_the_capture_thread():
+    class Faulty:
+        def process(self, frame):
+            if frame.sequence == 5:
+                raise RuntimeError("boom")
+            return frame
+
+    cam = FakeCamera(total=30)
+    harness = SimpleHarness(cam)
+    inline = Collect()
+    harness.add_consumer(inline)
+    harness.set_stage(Faulty())
+    harness.start()
+    assert cam.polls_done.wait(1.0)
+    harness.stop()
+    assert inline.seqs == [n for n in range(1, 31) if n != 5]
+    assert harness.error is None
+
+
 def test_stop_flushes_queued_frames_to_recorder():
     cam = FakeCamera(total=30)
     harness = SimpleHarness(cam)

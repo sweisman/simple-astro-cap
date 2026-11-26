@@ -63,6 +63,17 @@ class SimpleHarness(FrameProducer):
         self.error: BaseException | None = None
         self._last_frame_mono = 0.0
         self._stop_gave_up = False  # a stop() already waited out a stuck capture thread
+        self._stage = None
+
+    def set_stage(self, stage) -> None:
+        """Put ``stage.process(frame)`` between the camera and every consumer.
+
+        It runs on the capture thread for each frame and returns the frame to
+        pass on (it may be a new one) or None to pass on nothing. Software
+        HDR is the one user: it takes several camera frames per frame it
+        makes. None removes it.
+        """
+        self._stage = stage
 
     @property
     def camera(self) -> CameraBase:
@@ -215,6 +226,15 @@ class SimpleHarness(FrameProducer):
                     time.sleep(0.001)
                     continue
                 self._last_frame_mono = time.monotonic()
+                stage = self._stage
+                if stage is not None:
+                    try:
+                        frame = stage.process(frame)
+                    except Exception:
+                        log.exception("Frame stage %s failed; frame dropped", stage)
+                        continue
+                    if frame is None:
+                        continue
                 with self._lock:
                     inline = list(self._inline)
                     queued = tuple(self._queued)

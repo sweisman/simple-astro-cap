@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import time
 
 import numpy as np
@@ -74,6 +75,7 @@ def _generate_test_card(w: int, h: int, max_val: int, dtype: np.dtype) -> np.nda
 _CARD_LEVEL = 0.02   # test card scaled down to faint background
 _STAR_LEVEL = 0.03   # faint point sources
 _PLANET_LEVEL = 1.0  # bright disc
+_GLOW_LEVEL = 0.3    # scattered light at the planet's edge, fading outward
 # Native-HDR compression: scene is divided by this so the planet no longer
 # clips at gains where the stars are visible.
 _NATIVE_HDR_COMPRESSION = 16.0
@@ -104,19 +106,29 @@ def _generate_scene(w: int, h: int, max_val: int) -> np.ndarray:
     y0, y1 = max(0, cy - r), min(h, cy + r + 1)
     x0, x1 = max(0, cx - r), min(w, cx + r + 1)
     sub = disc[(y0 - (cy - r)):(y1 - (cy - r)), (x0 - (cx - r)):(x1 - (cx - r))]
+    # Glow around the planet, as a real lens gives: it fills the range between
+    # the stars and the disc, which software HDR needs to match its two gains.
+    gy, gx = np.ogrid[:h, :w]
+    scene += (_GLOW_LEVEL * max_val) * np.exp(-np.hypot(gy - cy, gx - cx) / (3.0 * r)).astype(np.float32)
     region = scene[y0:y1, x0:x1]
     region[sub] = _PLANET_LEVEL * max_val
     return scene
 
 
 class SimCamera(CameraBase):
-    """Test-pattern camera for GUI development without hardware."""
+    """Test-pattern camera for GUI development without hardware.
 
-    def __init__(self) -> None:
+    ``native_hdr=False`` gives a camera with no sensor HDR mode, which is what
+    software HDR is for (``--sim-no-hdr``).
+    """
+
+    def __init__(self, native_hdr: bool = True) -> None:
+        self._info = _SIM_INFO if native_hdr else dataclasses.replace(_SIM_INFO, has_hdr=False)
         self._connected = False
         self._live = False
         self._exposure_us = 10000.0
         self._gain = 50.0
+        self._usb_traffic = 0.0
         self._bin = 1
         self._bit_depth = 8
         self._roi = ROI(0, 0, _SIM_INFO.sensor_width, _SIM_INFO.sensor_height)
@@ -136,7 +148,7 @@ class SimCamera(CameraBase):
         pass
 
     def get_pre_open_info(self) -> CameraInfo:
-        return _SIM_INFO
+        return self._info
 
     def set_connect_roi(self, roi: ROI) -> None:
         self._pending_roi = roi
@@ -149,6 +161,7 @@ class SimCamera(CameraBase):
             self._roi = self._pending_roi
             self._pending_roi = None
         self._connected = True
+        self._usb_traffic = 0.0  # as the real backends: their default at every connect
         self._seq = 0
 
     def disconnect(self) -> None:
@@ -159,13 +172,14 @@ class SimCamera(CameraBase):
         return self._connected
 
     def get_info(self) -> CameraInfo:
-        return _SIM_INFO
+        return self._info
 
     def get_param_range(self, param: Param) -> ParamRange | None:
         ranges = {
             Param.EXPOSURE: ParamRange(1.0, 60_000_000.0, 1.0),
             Param.GAIN: ParamRange(0.0, 100.0, 1.0),
             Param.OFFSET: ParamRange(0.0, 255.0, 1.0),
+            Param.USB_TRAFFIC: ParamRange(0.0, 100.0, 1.0),
         }
         return ranges.get(param)
 
@@ -188,7 +202,7 @@ class SimCamera(CameraBase):
         return self._gain
 
     def supports_hdr(self) -> bool:
-        return True
+        return self._info.has_hdr
 
     def set_hdr(self, enabled: bool) -> None:
         self._hdr = enabled
@@ -222,6 +236,8 @@ class SimCamera(CameraBase):
             self.set_exposure(value)
         elif param == Param.GAIN:
             self.set_gain(value)
+        elif param == Param.USB_TRAFFIC:
+            self._usb_traffic = max(0.0, min(100.0, value))
         else:
             pass  # silently ignore unsupported
 
@@ -230,7 +246,12 @@ class SimCamera(CameraBase):
             return self.get_exposure()
         elif param == Param.GAIN:
             return self.get_gain()
+        elif param == Param.USB_TRAFFIC:
+            return self._usb_traffic
         return 0.0
+
+    def usb_traffic_label(self) -> tuple[str, str]:
+        return "USB traffic", "Simulated: each step adds 1 ms to every frame. 0 is fastest"
 
     def capture_single(self) -> Frame:
         return self._generate_frame()
@@ -245,7 +266,7 @@ class SimCamera(CameraBase):
         if not self._live:
             return None
         # Simulate frame rate limited by exposure time
-        delay = min(self._exposure_us / 1_000_000.0, 0.1)
+        delay = min(self._exposure_us / 1_000_000.0, 0.1) + self._usb_traffic / 1000.0
         time.sleep(delay)
         return self._generate_frame()
 

@@ -551,6 +551,210 @@ def stage_explat(args) -> None:
     say("disconnected")
 
 
+def stage_gainlat(args) -> None:
+    """Which frame first carries a new gain, and how many does a change spoil?
+
+    Works with the cap on: dark noise grows with gain, so each frame's noise
+    says which gain it was read with. Prints the frames that follow a change
+    (noise in the top third / bottom third, and in eight bands down the frame
+    for the first change each way), then gain changed after every frame, then
+    gain changed in blocks of ``--block`` frames.
+    """
+    cam = MultiCamera()
+    cid = find(cam, args.cam)
+    connect(cam, cid, bits=args.bits, roi_wh=args.roi or (1920, 1080))
+    cam.set_exposure(args.exp or 5000.0)
+    cam.set_param(Param.OFFSET, 30.0)
+    rng = cam.get_param_range(Param.GAIN)
+    low, high = args.gains or (rng.min_val, float(round(rng.max_val * 0.85)))
+    cam.set_gain(low)
+    if args.traffic is not None:
+        cam.set_param(Param.USB_TRAFFIC, args.traffic)
+    cam.start_live()
+
+    def nxt():
+        end = time.monotonic() + 10.0
+        while time.monotonic() < end:
+            f = cam.get_live_frame(timeout_ms=100)
+            if f is not None:
+                return f
+            time.sleep(0.001)  # as the capture thread does; a tight poll starves the QHY SDK
+        raise SystemExit("no frame within 10 s")
+
+    def spread(d) -> float:
+        p = np.percentile(d, [16, 84])
+        return float(p[1] - p[0]) / 2
+
+    def thirds(d) -> str:
+        n = d.shape[0] // 3
+        return f"{spread(d[:n]):.0f}/{spread(d[-n:]):.0f}"
+
+    def run(plan):
+        """Set each gain in ``plan`` (None: leave it) and take the next frame.
+
+        Frames are thinned and kept; nothing is measured until afterwards, so
+        the loop keeps up with the camera.
+        """
+        out, last = [], time.monotonic()
+        for g in plan:
+            call = None
+            if g is not None:
+                c0 = time.monotonic()
+                cam.set_gain(g)
+                call = (time.monotonic() - c0) * 1000
+            f = nxt()
+            now = time.monotonic()
+            out.append((f.data[::2, ::4].copy(), (now - last) * 1000, call))
+            last = now
+        return out
+
+    if args.gains is None:
+        row = []
+        for g in np.linspace(rng.min_val, rng.max_val, 13):
+            cam.set_gain(float(round(g)))
+            d = run([None] * 8)[-1][0]
+            row.append(f"{round(g)}: {spread(d):.0f} ({np.median(d):.0f})")
+        say("noise against gain (median level in brackets): " + "  ".join(row))
+        cam.set_gain(low)
+    steady = run([None] * 48)[8:]
+    ms = np.array([m for _, m, _ in steady])
+    say(f"gain {low:g}: noise {thirds(steady[-1][0])}, {1000 / np.median(ms):.1f} fps "
+        f"(interval {ms.min():.1f}-{ms.max():.1f} ms)")
+    for i in range(args.count):
+        for target in (high, low):
+            got = run([target] + [None] * 7)
+            say(f"  -> gain {target:g}: " + "  ".join(f"{thirds(d)}@{m:.0f}ms" for d, m, _ in got))
+            if i == 0 and args.bands:
+                for n, (d, _, _) in enumerate(got[:4], 1):
+                    h = d.shape[0] // 8
+                    say(f"       frame {n} in 8 bands: "
+                        + " ".join(f"{spread(d[j * h:(j + 1) * h]):.0f}" for j in range(8)))
+    cam.set_gain(high)
+    hi_ref = spread(run([None] * 30)[-1][0])
+    cam.set_gain(low)
+    lo_ref = spread(run([None] * 30)[-1][0])
+
+    def show(got) -> str:
+        out = ""
+        for d, _, call in got:
+            s = spread(d)
+            which = "L" if abs(s / lo_ref - 1) <= 0.15 else "H" if abs(s / hi_ref - 1) <= 0.08 else "x"
+            out += ("^" if call is not None else "") + which
+        return out
+
+    say(f"L = noise {lo_ref:.0f} (gain {low:g}), H = noise {hi_ref:.0f} (gain {high:g}), "
+        "x = neither, ^ = gain changed before this frame")
+    say("changed after every frame: " + show(run([high if i % 2 == 0 else low for i in range(40)])))
+    run([None] * 30)
+    k = args.block
+    cycles = max(2, 128 // k)
+    t0 = time.monotonic()
+    got = run(([high] + [None] * (k - 1) + [low] + [None] * (k - 1)) * cycles)
+    secs = time.monotonic() - t0
+    say(f"changed every {k} frames:")
+    for c in range(cycles):
+        say("    " + show(got[c * 2 * k:(c + 1) * 2 * k]))
+    calls = np.array([c for _, _, c in got if c is not None])
+    after = np.array([m for _, m, c in got if c is not None])
+    rest = np.array([m for _, m, c in got if c is None])
+    say(f"    {len(got) / secs:.1f} fps; gain call {np.median(calls):.1f} ms (max {calls.max():.1f}); "
+        f"frame interval after a call {np.median(after):.0f} ms (max {after.max():.0f}), "
+        f"otherwise {np.median(rest):.0f} ms (max {rest.max():.0f})")
+    cam.stop_live()
+    cam.disconnect()
+    say("disconnected")
+
+
+def stage_softhdr(args) -> None:
+    """Run software HDR on the camera and check which frames it used.
+
+    Works with the cap on. Each frame's dark noise says which gain it was
+    read at (L, H, or x for neither), independently of what the HDR code
+    concluded. Prints the frames in order: ^ after a frame means the gain
+    was changed then, * means an HDR frame was made from it. With the cap on
+    nothing is merged (no brightness range to match the gains on), so this
+    tests the sequencing; the merge needs a lit scene.
+    """
+    from simple_astro_cap.pipeline.soft_hdr import SoftHdr
+
+    cam = MultiCamera()
+    cid = find(cam, args.cam)
+    connect(cam, cid, bits=16, roi_wh=args.roi or (1920, 1080))
+    cam.set_exposure(args.exp or 5000.0)
+    cam.set_param(Param.OFFSET, 30.0)
+    rng = cam.get_param_range(Param.GAIN)
+    low, high = args.gains or (rng.min_val, float(round(rng.max_val * 0.85)))
+    if args.traffic is not None:
+        cam.set_param(Param.USB_TRAFFIC, args.traffic)
+    cam.set_gain(low)
+    cam.start_live()
+
+    def nxt():
+        end = time.monotonic() + 10.0
+        while time.monotonic() < end:
+            f = cam.get_live_frame(timeout_ms=100)
+            if f is not None:
+                return f
+            time.sleep(0.001)
+        raise SystemExit("no frame within 10 s")
+
+    def spread(f) -> float:
+        p = np.percentile(f.data[::4, ::8], [16, 84])
+        return float(p[1] - p[0]) / 2
+
+    def reference(gain: float) -> float:
+        cam.set_gain(gain)
+        end = time.monotonic() + 4.0
+        while time.monotonic() < end:
+            f = nxt()
+        return spread(f)
+
+    hi_ref, lo_ref = reference(high), reference(low)
+    say(f"L = noise {lo_ref:.0f} (gain {low:g}), H = noise {hi_ref:.0f} (gain {high:g})")
+
+    class Noting:
+        """The camera as the HDR code sees it, noting each gain change."""
+        changed = False
+
+        def set_gain(self, value: float) -> None:
+            cam.set_gain(value)
+            self.changed = True
+
+    proxy = Noting()
+    hdr = SoftHdr(proxy, low, high)
+    kinds, pairs, text = {}, [], ""
+    raw = 0
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < args.secs:
+        f = nxt()
+        raw += 1
+        s = spread(f)
+        kinds[f.sequence] = ("L" if abs(s / lo_ref - 1) <= 0.15
+                             else "H" if abs(s / hi_ref - 1) <= 0.08 else "x")
+        out = hdr.process(f)
+        text += kinds[f.sequence]
+        if out is not None:
+            pairs.append(hdr.last_pair)
+            text += "*"
+        if proxy.changed:
+            text += "^"
+            proxy.changed = False
+    secs = time.monotonic() - t0
+    status = hdr.status()
+    hdr.close()
+    cam.stop_live()
+    wrong = [(p, s) for p, s in pairs if kinds.get(p) != "L" or kinds.get(s) != "H"]
+    say(f"{raw} camera frames in {secs:.1f} s ({raw / secs:.1f} fps); {len(pairs)} HDR frames "
+        f"({len(pairs) / secs:.1f} per second); wrong pairs: {len(wrong)} {wrong[:5]}")
+    say(f"status: {status}")
+    for i in range(0, min(len(text), 480), 120):
+        say("    " + text[i:i + 120])
+    if len(text) > 600:
+        say("    ... " + text[-120:])
+    cam.disconnect()
+    say("disconnected")
+
+
 def stage_seq(args) -> None:
     """Run a comma-separated list of operations, for bisecting SDK misbehaviour.
 
@@ -994,6 +1198,189 @@ def stage_prof(args) -> None:
     shutil.rmtree(work, ignore_errors=True)
 
 
+def stage_hdrwin(args) -> None:
+    """Software HDR in the real window: tick HDR, record a SER, untick.
+
+    Works with the cap on (frames are made, nothing is merged). Prints the
+    region the window connected at, the HDR status line as it changes, the
+    session file's HDR lines, and whether the gain was put back.
+    """
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import shutil
+
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from simple_astro_cap import settings
+    from simple_astro_cap.gui.main_window import MainWindow
+
+    work = OUT / "hdrwin"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    settings._SETTINGS_DIR = work
+    settings._SETTINGS_FILE = work / "settings.json"
+    QMessageBox.critical = QMessageBox.warning = lambda *a, **k: say("DIALOG:", a[2])
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(MultiCamera())
+    win.resize(1400, 900)
+    win.show()
+    panel, rec = win._camera_panel, win._recording_panel
+    rec.output_dir_edit.setText(str(work / "captures"))
+    shown = [""]
+
+    def pump(secs: float, until=None) -> bool:
+        end = time.monotonic() + secs
+        while time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.002)
+            text = f"{win._status_hdr.text()} | {win._status_fps.text()}"
+            if win._status_hdr.text() != shown[0].split(" | ")[0]:
+                shown[0] = text
+                say(f"  status bar: {text}")
+            if until is not None and until():
+                return True
+        return until is None
+
+    def pick(combo, want: str) -> None:
+        for i in range(combo.count()):
+            if want.lower() in combo.itemText(i).lower():
+                combo.setCurrentIndex(i)
+                return
+
+    pick(panel.camera_combo, args.cam)
+    pump(0.2)
+    pick(panel.bit_depth_combo, "16")
+    panel.resolution_combo.addItem("test", args.roi or (1920, 1080))
+    panel.resolution_combo.setCurrentIndex(panel.resolution_combo.count() - 1)
+    win._on_connect()
+    pump(1.5)
+    low, high = args.gains or (40.0, 196.0)
+    say(f"connected at {win._camera.get_roi()}; checkbox '{panel.hdr_check.text()}' "
+        f"enabled={panel.hdr_check.isEnabled()}; suggested star gain {panel.star_gain_spin.value():g}")
+    if args.exp:
+        panel.display_exposure_us(args.exp)
+        win._on_exposure_changed(args.exp)
+    if args.traffic is not None:
+        win._camera.set_param(Param.USB_TRAFFIC, args.traffic)
+    panel.gain_spin.setValue(low)
+    panel.star_gain_spin.setValue(high)
+    pump(2.0)
+    say(f"before HDR: {win._status_fps.text()}")
+    panel.hdr_check.setChecked(True)
+    made = pump(args.secs, lambda: win._soft_hdr.status().frames >= 3)
+    say(f"HDR frames after ticking: {win._soft_hdr.status()}" + ("" if made else "  (fewer than 3)"))
+    pick(rec.format_combo, "SER")
+    win._on_start_recording()
+    pump(args.secs)
+    say(f"while recording: {win._status_rec.text()} | {win._status_fps.text()}")
+    win._on_stop_recording()
+    pump(60, lambda: win._recorder is None)
+    say(f"recording: {win._status_rec.text()}")
+    for txt in sorted((work / "captures").rglob("*.txt")):
+        for line in txt.read_text().splitlines():
+            if line.startswith(("hdr", "frames_", "start_gain", "end_gain", "actual_fps", "error")):
+                say("    " + line[:110])
+    for ser in sorted((work / "captures").rglob("*.ser")):
+        verify_ser(ser)
+    panel.hdr_check.setChecked(False)
+    pump(2.5)
+    say(f"after unticking: camera gain {win._camera.get_gain():g} (Gain field {panel.gain_spin.value():g}), "
+        f"{win._status_fps.text()}, status '{win._status_hdr.text()}'")
+    win.close()
+    pump(0.3)
+    shutil.rmtree(work, ignore_errors=True)
+
+
+def stage_traffic(args) -> None:
+    """The USB traffic field in the real window, across a reconnect.
+
+    Sets the field while live, disconnects, connects again (the saved value
+    is then applied by the window itself) and sets it back. After each step:
+    the frame rate, and how many frames were all zero or a repeat of the one
+    before, which is how a QHY showed a traffic change made at the wrong time.
+    """
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import shutil
+
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from simple_astro_cap import settings
+    from simple_astro_cap.gui.main_window import MainWindow
+    from simple_astro_cap.pipeline.abc import FrameConsumer
+
+    work = OUT / "traffic"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    settings._SETTINGS_DIR = work
+    settings._SETTINGS_FILE = work / "settings.json"
+    QMessageBox.critical = QMessageBox.warning = lambda *a, **k: say("DIALOG:", a[2])
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(MultiCamera())
+    win.resize(1400, 900)
+    win.show()
+    panel = win._camera_panel
+
+    class Watch(FrameConsumer):
+        def __init__(self):
+            self.n = self.zero = self.repeat = 0
+            self.prev = None
+
+        def on_frame(self, frame):
+            thin = frame.data[::8, ::8]
+            self.n += 1
+            self.zero += not thin.any()
+            self.repeat += self.prev is not None and np.array_equal(thin, self.prev)
+            self.prev = thin.copy()
+
+    def pump(secs: float) -> None:
+        end = time.monotonic() + secs
+        while time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.002)
+
+    def measure(label: str) -> None:
+        watch = Watch()
+        win._harness.add_consumer(watch)
+        t0 = time.monotonic()
+        pump(args.secs)
+        win._harness.remove_consumer(watch)
+        spin = panel.usb_traffic_spin
+        say(f"{label}: field {spin.value():g}, camera {win._camera.get_param(Param.USB_TRAFFIC):g}, "
+            f"{watch.n / (time.monotonic() - t0):.1f} fps, {watch.n} frames, "
+            f"{watch.zero} all zero, {watch.repeat} repeated")
+
+    def connect_window() -> None:
+        win._on_connect()
+        pump(1.5)
+
+    for i in range(panel.camera_combo.count()):
+        if args.cam.lower() in panel.camera_combo.itemText(i).lower():
+            panel.camera_combo.setCurrentIndex(i)
+    pump(0.2)
+    panel.bit_depth_combo.setCurrentText(str(args.bits or 16))
+    panel.resolution_combo.addItem("test", args.roi or (1920, 1080))
+    panel.resolution_combo.setCurrentIndex(panel.resolution_combo.count() - 1)
+    connect_window()
+    spin = panel.usb_traffic_spin
+    say(f"field '{panel._form.labelForField(spin).text()}' shown={not spin.isHidden()} "
+        f"range {spin.minimum():g}..{spin.maximum():g}; tip: {spin.toolTip()}")
+    start = spin.value()
+    want = args.traffic if args.traffic is not None else 10.0
+    measure("as connected")
+    spin.setValue(want)
+    measure("changed while live")
+    for n in range(args.count):
+        win._on_disconnect()
+        pump(0.5)
+        connect_window()
+        measure(f"reconnect {n + 1} (value put back by the window)")
+    spin.setValue(start)
+    measure("set back while live")
+    say(f"saved: {win._gather_settings().usb_traffic}")
+    win.close()
+    pump(0.3)
+    shutil.rmtree(work, ignore_errors=True)
+
+
 def stage_unplug(args) -> None:
     """Record in the real window and wait for the cable to be pulled.
 
@@ -1153,7 +1540,8 @@ def stage_unplug(args) -> None:
 STAGES = {"gui": stage_gui, "prof": stage_prof, "roi": stage_roi, "unplug": stage_unplug,
           "info": stage_info, "live": stage_live, "reconnect": stage_reconnect,
           "params": stage_params, "hdr": stage_hdr, "cycle": stage_cycle, "seq": stage_seq,
-          "explat": stage_explat}
+          "explat": stage_explat, "gainlat": stage_gainlat, "softhdr": stage_softhdr, "hdrwin": stage_hdrwin,
+          "traffic": stage_traffic}
 
 
 def main() -> None:
@@ -1182,6 +1570,11 @@ def main() -> None:
     ap.add_argument("--count", type=int, default=8, help="cycle: live start/stop cycles")
     ap.add_argument("--pair", type=lambda s: tuple(float(v) for v in s.split(",")),
                     default=(10_000.0, 200_000.0), help="explat: short,long exposure in us")
+    ap.add_argument("--gains", type=lambda s: tuple(float(v) for v in s.split(",")),
+                    default=None, help="gainlat: low,high gain (default: min and 85%% of max)")
+    ap.add_argument("--block", type=int, default=6, help="gainlat: frames per gain in the block test")
+    ap.add_argument("--bands", action="store_true",
+                    help="gainlat: also print the noise in eight bands down the first frames after a change")
     ap.add_argument("--delay", type=float, default=0.0, help="cycle: pause after each stop")
     ap.add_argument("--retraffic", action="store_true",
                     help="cycle: set USB traffic again before each start")

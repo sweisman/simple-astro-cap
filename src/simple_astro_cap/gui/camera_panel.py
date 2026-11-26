@@ -24,6 +24,9 @@ from simple_astro_cap.camera.abc import CameraInfo, Param, ParamRange
 from simple_astro_cap.util.units import ExposureUnit
 
 
+_GAIN_UNKNOWN_MAX = 100000  # gain fields' upper limit before a camera gives its own
+
+
 @dataclass
 class _Field:
     """A navigable field in the panel."""
@@ -51,7 +54,9 @@ class CameraPanel(QGroupBox):
     gain_changed = Signal(float)
     auto_gain_toggled = Signal(bool)
     offset_changed = Signal(float)
-    hdr_toggled = Signal(bool)  # hardware HDR (only shown on capable cameras)
+    hdr_toggled = Signal(bool)  # the sensor's HDR mode, or software HDR without one
+    star_gain_changed = Signal(float)  # software HDR's second gain
+    usb_traffic_changed = Signal(float)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__("Camera", parent)
@@ -63,6 +68,7 @@ class CameraPanel(QGroupBox):
 
     def _build_ui(self) -> None:
         layout = QFormLayout(self)
+        self._form = layout
         layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(2)
@@ -179,7 +185,9 @@ class CameraPanel(QGroupBox):
 
         self.gain_spin = QDoubleSpinBox()
         self.gain_spin.setDecimals(0)
-        self.gain_spin.setRange(0, 100)
+        # Wide until a camera gives its range on connect: a saved gain above
+        # 100 (a QHY goes to 230) must survive being restored at startup.
+        self.gain_spin.setRange(0, _GAIN_UNKNOWN_MAX)
         self.gain_spin.setValue(50)
         self.gain_spin.setKeyboardTracking(False)
         self.gain_spin.setEnabled(False)
@@ -190,17 +198,31 @@ class CameraPanel(QGroupBox):
         self.auto_gain_check.setToolTip("Not supported by this camera")
         add_field("auto_gain", "", self.auto_gain_check)
 
-        # Hardware HDR: a live sensor mode (applies to view, recordings and
-        # snaps). The row is shown whenever the selected camera has it, and
-        # enabled only when connected in 16-bit mode.
+        # HDR applies to the view, recordings and snaps alike. On a camera
+        # with a sensor HDR mode it is that mode; on any other it is done in
+        # software, alternating between Gain and Star gain and merging the
+        # frames. The row is shown once a camera is chosen, and enabled only
+        # when connected in 16-bit mode.
         self.hdr_check = QCheckBox("HDR")
         self.hdr_check.setEnabled(False)
         self.hdr_check.setVisible(False)
         self._hdr_available = False
+        self._hdr_native = False
         self._recording = False
         self._auto_exposure_supported = False
         self._auto_gain_supported = False
         add_field("hdr", "", self.hdr_check)
+
+        self.star_gain_spin = QDoubleSpinBox()
+        self.star_gain_spin.setDecimals(0)
+        self.star_gain_spin.setRange(0, _GAIN_UNKNOWN_MAX)
+        self.star_gain_spin.setValue(0)
+        self.star_gain_spin.setKeyboardTracking(False)
+        self.star_gain_spin.setEnabled(False)
+        self.star_gain_spin.setToolTip(
+            "Software HDR: the gain for the faint half of each frame (Gain is the bright half)")
+        add_field("star_gain", "Star gain:", self.star_gain_spin)
+        layout.setRowVisible(self.star_gain_spin, False)
 
         self.offset_spin = QDoubleSpinBox()
         self.offset_spin.setDecimals(0)
@@ -210,6 +232,15 @@ class CameraPanel(QGroupBox):
         self.offset_spin.setEnabled(False)
         self.offset_spin.setToolTip("ADC offset (black level)")
         add_field("offset", "Offset:", self.offset_spin)
+
+        # The camera's USB rate control. Its name, range and direction are the
+        # camera's own (set_usb_traffic), so the row shows only once connected.
+        self.usb_traffic_spin = QDoubleSpinBox()
+        self.usb_traffic_spin.setDecimals(0)
+        self.usb_traffic_spin.setKeyboardTracking(False)
+        self.usb_traffic_spin.setEnabled(False)
+        add_field("usb_traffic", "USB traffic:", self.usb_traffic_spin)
+        layout.setRowVisible(self.usb_traffic_spin, False)
 
         # Disable all labels except camera/status initially
         self._set_preconnect_labels_enabled(False)
@@ -253,6 +284,8 @@ class CameraPanel(QGroupBox):
         self.auto_gain_check.toggled.connect(self._on_auto_gain_toggled)
         self.offset_spin.valueChanged.connect(lambda v: self.offset_changed.emit(v))
         self.hdr_check.toggled.connect(self._on_hdr_toggled)
+        self.star_gain_spin.valueChanged.connect(lambda v: self.star_gain_changed.emit(v))
+        self.usb_traffic_spin.valueChanged.connect(lambda v: self.usb_traffic_changed.emit(v))
         for sig in (self.bit_depth_combo.currentIndexChanged, self.bin_combo.currentIndexChanged,
                     self.auto_exposure_check.toggled, self.auto_gain_check.toggled):
             sig.connect(lambda _v: self._update_hdr_enabled())
@@ -263,7 +296,7 @@ class CameraPanel(QGroupBox):
         """Can this field be focused right now?"""
         if field.pre_connect and self._connected:
             return False
-        if not field.widget.isEnabled():
+        if not field.widget.isEnabled() or field.widget.isHidden():
             return False
         return True
 
@@ -496,39 +529,57 @@ class CameraPanel(QGroupBox):
             # fight it, and binning is a different readout mode.
             self.auto_exposure_check.setChecked(False)
             self.auto_gain_check.setChecked(False)
+            if not self._hdr_native:
+                # Software HDR tells its two gains apart by how the frames
+                # look; an exposure that keeps moving would undo that.
+                self.soft_auto_exposure_check.setChecked(False)
         self._apply_hdr_locks()
         self.hdr_toggled.emit(checked)
+
+    @property
+    def hdr_is_software(self) -> bool:
+        """The HDR checkbox means software HDR (the camera has no HDR mode)."""
+        return self._hdr_available and not self._hdr_native
 
     def _apply_hdr_locks(self) -> None:
         """Disable options that conflict with HDR while it is on."""
         hdr_on = self.hdr_check.isChecked()
+        native_on = hdr_on and self._hdr_native
+        software_on = hdr_on and not self._hdr_native
         usable = self._connected and not self._recording
         self.bin_combo.setEnabled(usable and not hdr_on)
         self.auto_exposure_check.setEnabled(usable and self._auto_exposure_supported and not hdr_on)
         self.auto_gain_check.setEnabled(usable and self._auto_gain_supported and not hdr_on)
-        self.soft_auto_exposure_check.setEnabled(usable)
+        self.soft_auto_exposure_check.setEnabled(usable and not software_on)
 
         # QHY: "In Linearity HDR mode, the Gain and Offset values are set by
         # default and do not need to be adjusted. Any Gain and Offset settings
         # in the software will have no effect." Grey them out rather than let
-        # them look live while the camera ignores them.
+        # them look live while the camera ignores them. In software HDR, Gain
+        # stays live: it is the planet gain.
         # Auto-gain also owns gain_spin (_on_auto_gain_toggled), so honour it
         # here too or turning HDR off would re-enable gain under auto-gain.
         # Gain stays adjustable while recording (as exposure does); changes
         # are logged to the session .txt. Bin/offset stay locked.
         self.gain_spin.setEnabled(
-            self._connected and not hdr_on and not self.auto_gain_check.isChecked())
+            self._connected and not native_on and not self.auto_gain_check.isChecked())
         self.offset_spin.setEnabled(usable and not hdr_on)
 
-        if hdr_on:
-            for w in (self.bin_combo, self.auto_exposure_check, self.auto_gain_check):
-                w.setToolTip("Disabled while HDR is on")
+        off = "Disabled while HDR is on"
+        self.bin_combo.setToolTip(off if hdr_on else "")
+        self.soft_auto_exposure_check.setToolTip(
+            off if software_on else "Software auto-exposure based on frame brightness")
+        if native_on:
             for w in (self.gain_spin, self.offset_spin):
                 w.setToolTip("HDR sets gain and offset itself; changes here have no effect")
         else:
-            self.bin_combo.setToolTip("")
-            self.gain_spin.setToolTip("")
-            self.offset_spin.setToolTip("")
+            self.gain_spin.setToolTip(
+                "Software HDR: the gain for the bright half of each frame" if software_on else "")
+            self.offset_spin.setToolTip(off if software_on else "ADC offset (black level)")
+        if hdr_on:
+            for w in (self.auto_exposure_check, self.auto_gain_check):
+                w.setToolTip(off)
+        else:
             self.auto_exposure_check.setToolTip(
                 "" if self._auto_exposure_supported else "Not supported by this camera")
             self.auto_gain_check.setToolTip(
@@ -643,29 +694,39 @@ class CameraPanel(QGroupBox):
         self._apply_hdr_locks()  # keep autos disabled if HDR is already on
 
     def set_hdr_capability(self, native_hdr: bool) -> None:
-        """Show the HDR row whenever the selected camera supports it."""
-        self._hdr_available = native_hdr
-        self.hdr_check.setVisible(native_hdr)
+        """Offer HDR for the selected camera: its sensor mode, or software HDR."""
+        self._hdr_available = True
+        self._hdr_native = native_hdr
+        self.hdr_check.setVisible(True)
+        self.hdr_check.setText("HDR" if native_hdr else "HDR (software)")
+        self._form.setRowVisible(self.star_gain_spin, not native_hdr)
         self._update_hdr_enabled()
 
     def _update_hdr_enabled(self) -> None:
-        """HDR needs 16-bit, 1x1 binning, no hardware auto-exposure/gain, not recording."""
+        """HDR needs 16-bit, no hardware auto-exposure/gain, not recording; the
+        sensor mode also needs 1x1 binning."""
         is_16 = self.selected_bit_depth == 16
-        unbinned = self.bin_combo.currentData() in (None, 1)
+        unbinned = not self._hdr_native or self.bin_combo.currentData() in (None, 1)
         no_auto = not (self.auto_exposure_check.isChecked() or self.auto_gain_check.isChecked())
         self.hdr_check.setEnabled(
             self._hdr_available and self._connected and is_16 and unbinned
             and no_auto and not self._recording
         )
+        self.star_gain_spin.setEnabled(self._connected and self.hdr_is_software)
         if not is_16:
             self.hdr_check.setToolTip("Requires 16-bit mode (select before connecting)")
         elif not unbinned:
             self.hdr_check.setToolTip("Requires 1x1 binning")
         elif not no_auto:
             self.hdr_check.setToolTip("Turn off hardware auto-exposure/auto-gain first")
-        else:
+        elif self._hdr_native:
             self.hdr_check.setToolTip(
                 "Sensor dual-gain HDR: applies to live view, recordings and snaps"
+            )
+        else:
+            self.hdr_check.setToolTip(
+                "Alternates between Gain and Star gain and merges the two frames: "
+                "applies to live view, recordings and snaps"
             )
 
     def set_connected(self, connected: bool) -> None:
@@ -706,7 +767,24 @@ class CameraPanel(QGroupBox):
             self.hdr_check.blockSignals(True)
             self.hdr_check.setChecked(False)
             self.hdr_check.blockSignals(False)
+            self.set_usb_traffic(None)
         self._update_hdr_enabled()
+
+    def set_usb_traffic(self, prange: ParamRange | None, label: str = "", tip: str = "",
+                        value: float = 0.0) -> None:
+        """Show the connected camera's USB rate control, or hide the row (None)."""
+        spin = self.usb_traffic_spin
+        self._form.setRowVisible(spin, prange is not None)
+        spin.setEnabled(prange is not None)
+        if prange is None:
+            return
+        self._form.labelForField(spin).setText(f"{label}:")
+        spin.setToolTip(tip)
+        spin.blockSignals(True)
+        spin.setRange(prange.min_val, prange.max_val)
+        spin.setSingleStep(prange.step)
+        spin.setValue(value)
+        spin.blockSignals(False)
 
     def set_recording(self, recording: bool) -> None:
         self._recording = recording
@@ -737,10 +815,17 @@ class CameraPanel(QGroupBox):
 
     def set_param_range(self, param: Param, prange: ParamRange) -> None:
         if param == Param.GAIN:
-            self.gain_spin.blockSignals(True)
-            self.gain_spin.setRange(prange.min_val, prange.max_val)
-            self.gain_spin.setSingleStep(prange.step)
-            self.gain_spin.blockSignals(False)
+            for spin in (self.gain_spin, self.star_gain_spin):
+                spin.blockSignals(True)
+                spin.setRange(prange.min_val, prange.max_val)
+                spin.setSingleStep(prange.step)
+                spin.blockSignals(False)
+            if self.star_gain_spin.value() <= prange.min_val:
+                # Never chosen: suggest one well above the planet gain.
+                self.star_gain_spin.blockSignals(True)
+                self.star_gain_spin.setValue(round(max(
+                    0.6 * prange.max_val, (self.gain_spin.value() + prange.max_val) / 2)))
+                self.star_gain_spin.blockSignals(False)
         elif param == Param.OFFSET:
             self.offset_spin.blockSignals(True)
             self.offset_spin.setRange(prange.min_val, prange.max_val)

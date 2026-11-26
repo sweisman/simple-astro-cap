@@ -377,6 +377,11 @@ class PlayerOneCamera(CameraBase):
         val, _ = self._get_sdk().get_config(self._camera_id, cfg)
         return float(val)
 
+    def usb_traffic_label(self) -> tuple[str, str]:
+        return ("USB bandwidth",
+                "Percent of the USB link the camera may use: 100 is fastest. "
+                "Lower it if frames are lost")
+
     # --- Capture ---
 
     def capture_single(self) -> Frame:
