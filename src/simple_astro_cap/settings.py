@@ -20,7 +20,9 @@ _SETTINGS_FILE = _SETTINGS_DIR / "settings.json"
 class AppSettings:
     exposure_us: float = 5000.0
     gain: float = 50.0
-    offset: float = 0.0
+    # Not 0: on a QHY5III585M that put the dark level on the floor (8-bit mean
+    # 0.0), cutting off half the noise. 30 gives about 120 ADU of 4095.
+    offset: float = 30.0
     bit_depth: int = 8
     output_dir: str = "~/astro-captures"
     format_name: str = "SER"

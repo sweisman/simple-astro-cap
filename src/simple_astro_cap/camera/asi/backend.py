@@ -38,6 +38,7 @@ class AsiCamera(CameraBase):
         self._live = False
         self._info: CameraInfo | None = None
         self._roi: ROI | None = None
+        self._unbinned_roi: ROI | None = None  # the region in sensor pixels
         self._bin_mode = 1
         self._bit_depth = 8
         self._frame_buf: ctypes.Array | None = None
@@ -135,6 +136,7 @@ class AsiCamera(CameraBase):
             self._roi = self._pending_roi
         else:
             self._roi = ROI(0, 0, prop.MaxWidth, prop.MaxHeight)
+        self._unbinned_roi = self._roi
 
         img_type = ImgType.RAW16 if self._bit_depth == 16 else ImgType.RAW8
         sdk.set_roi_format(asi_id, self._roi.width, self._roi.height,
@@ -147,12 +149,24 @@ class AsiCamera(CameraBase):
         self._frame_buf = (ctypes.c_uint8 * buf_size)()
         self._frame_seq = 0
 
-        # Set defaults
+        # Set defaults. The bandwidth is a percentage of the full USB rate and
+        # the frame rate follows it: on an ASI678MM at full frame, 8-bit, 100
+        # gave 47 fps (the sensor's limit), 70 gave 34 and 40 gave 19, with no
+        # frames dropped at 100. Frames the link cannot carry are counted by
+        # sdk_dropped_frames().
         try:
-            sdk.set_control_value(asi_id, ControlType.BANDWIDTHOVERLOAD, 40)
-            log.info("Set default USB bandwidth: 40")
+            sdk.set_control_value(asi_id, ControlType.BANDWIDTHOVERLOAD, 100)
+            log.info("Set default USB bandwidth: 100")
         except AsiError:
             pass
+        # Bin on the sensor where the camera can. On an ASI678MM, 2x2 at full
+        # frame gave 75 fps this way against 18 from the SDK's software
+        # binning, which also dropped frames. Hardware binning averages.
+        try:
+            sdk.set_control_value(asi_id, ControlType.HARDWARE_BIN, 1)
+            log.info("Hardware binning on")
+        except AsiError:
+            log.info("This camera has no hardware binning")
         try:
             sdk.set_control_value(asi_id, ControlType.EXPOSURE, 20000)
             log.info("Set default exposure: 20000us")
@@ -328,12 +342,15 @@ class AsiCamera(CameraBase):
     def set_bin_mode(self, bin_factor: int) -> None:
         """Set binning. Caller must stop live streaming first."""
         self._require_connected()
-        # Recalculate ROI from full sensor
-        if self._info:
-            w = self._info.sensor_width // bin_factor
-            h = self._info.sensor_height // bin_factor
+        # Keep the region chosen at connect; without one, use the whole sensor.
+        base = self._unbinned_roi
+        if base is None and self._info:
+            base = ROI(0, 0, self._info.sensor_width, self._info.sensor_height)
+        if base is not None:
+            w, h = base.width // bin_factor, base.height // bin_factor
             # ASISetROIFormat: "Make sure iWidth%8 == 0 ... iHeight%2 == 0".
-            roi = ROI(0, 0, w - w % 8, h - h % 2)
+            # The start position is in binned pixels.
+            roi = ROI(base.x // bin_factor, base.y // bin_factor, w - w % 8, h - h % 2)
         else:
             roi = self._roi
         self._apply_roi_format(roi, bin_factor)
@@ -346,6 +363,8 @@ class AsiCamera(CameraBase):
     def set_roi(self, roi: ROI) -> None:
         self._require_connected()
         self._apply_roi_format(roi, self._bin_mode)
+        b = self._bin_mode
+        self._unbinned_roi = ROI(roi.x * b, roi.y * b, roi.width * b, roi.height * b)
 
     def _apply_roi_format(self, roi: ROI, bin_factor: int) -> None:
         """Push ROI/bin to the SDK, then commit state and resize the buffer.

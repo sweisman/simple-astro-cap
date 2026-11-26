@@ -9,7 +9,7 @@ Most astronomy camera applications are designed for full astrophotography setups
 ## Features
 
 - **Multi-camera support** — QHY, ZWO ASI, Player One, and Touptek cameras via native SDK bindings
-- **Live camera view** with dynamic zoom from fit-to-viewport through 100%, with scroll bars at higher zoom levels
+- **Live camera view** with dynamic zoom from fit-to-viewport through 100%, with scroll bars at higher zoom levels; redrawn at most 30 times a second however fast the camera is, so redrawing does not take CPU from capture
 - **Keyboard-centric controls** — field navigation, exposure/gain/zoom adjustment, capture, and recording all driven by keyboard
 - **Smart exposure stepping** — automatic unit switching (µs ±10, ms ±0.25/±1, s ±0.25) with seamless transitions at boundaries; finer 0.25ms steps in the 1–10ms range
 - **Portrait/landscape orientation** — rotates the live view only; recordings and snapshots always keep native sensor orientation (so Bayer metadata stays valid)
@@ -20,7 +20,8 @@ Most astronomy camera applications are designed for full astrophotography setups
 - **Recording limits** — set time (seconds), frame count, or both; when both are set, FPS is derived automatically to fit frames into the time window
 - **Session metadata** — each recording session writes a `.txt` summary (start/end time, why it stopped, first/last frame UTC, frames, FPS, exposure, gain, etc.)
 - **8-bit and 16-bit capture** — selectable before connecting
-- **Binning support** — 1x1 (default), 2x2 depending on camera capabilities, with safe stop/restart cycle
+- **Smaller resolutions** — selectable before connecting; taken from the middle of the sensor
+- **Binning support** — 1x1 (default), 2x2 depending on camera capabilities, with safe stop/restart cycle; done on the sensor where the camera can (ZWO), and a smaller resolution keeps its region when binned
 - **Offset (black level) control** — ADC offset persisted across sessions; range set per camera
 - **Sensor temperature** — live readout in the status bar (when supported by camera)
 - **Hardware auto-exposure/gain** — enabled when the camera supports it; greyed out otherwise
@@ -199,21 +200,35 @@ The QHY SDK has several quirks that required workarounds:
   - **A read mode is required, and the app does not select it yet.** `IsQHYCCDControlAvailable(CONTROL_HDR)` is true and `SetQHYCCDParam` reports success in any read mode, but `QHY5III585::SetHDRStatus` returns without doing anything unless the camera is in read mode 1, "Linearity HDR". The SDK offers that mode only when the camera's FPGA firmware is 24.12.5 or later; a QHY5III585M with FPGA 23.11.11 lists only "Full Resolution". Read modes are chosen with `SetQHYCCDReadMode` before `InitQHYCCD`. Until the backend does that, it reports HDR as unsupported rather than show a checkbox that changes nothing. `python scripts/hw_check.py info` prints the FPGA version and the read modes.
   - Not yet confirmed on hardware.
 
+## ZWO ASI SDK notes
+
+Measured on an ASI678MM (3840x2160, 12-bit) with SDK 1.41.
+
+- **USB bandwidth**: Set to 100 at connect; not yet exposed as a user control. It is a percentage of the full USB rate and the frame rate follows it. Full frame, 8-bit: 100 gives 47 fps (the sensor's limit), 70 gives 34, 40 gives 19. Full frame, 16-bit: 24 fps at 100, 10 at 40. 1920x1080, 16-bit: 85 fps at 100. No frames were dropped at 100 by the camera or the link; it can be changed between live sessions without trouble.
+- **Hardware binning** (`HardwareBin`) is switched on at connect where the camera has it. 2x2 is done on the sensor and averages: 75 fps at full frame, against 18 fps for the SDK's software 2x2, which also dropped as many frames again. 4x4 is hardware 2x2 followed by software 2x2 (71–75 fps); 3x3 is all software (23–27 fps, with SDK drops in 8-bit). Software stages sum in 8-bit and average in 16-bit. An ROI keeps its region when binned; the start position is in binned pixels, and a hardware-binned frame sits one binned row (2 sensor rows) lower than asked for.
+- **Dark level at high gain**: at gain 300 the 16-bit dark level settles at one of two values about 40 ADU (12-bit) apart after a settings change made while the stream is stopped, and stays there until the next one. Take dark frames in the same run as the frames they calibrate.
+- **Gain**: 0–600. The sensor's high-conversion-gain mode switches on at 182 (`ASIGetLMHGainOffset`): dark noise at 182 is about half that at 181. Out-of-range gain and offset are clamped by the SDK.
+- **Offset**: 0–350, about 4 ADU (12-bit) per step. At 0 or 1 the dark level is clipped at zero.
+- **16-bit output** carries the 12-bit samples in the top bits (steps of 16). `HighSpeedMode` changed neither the frame rate nor the sample depth.
+- **Auto exposure and auto gain** are run by the SDK up to `AutoExpMaxExpMS` and `AutoExpMaxGain`, which this app does not set. The SDK remembers control values between sessions (this camera came up with a 30 s exposure limit), so auto exposure on a dark scene can settle on very long exposures.
+- **A pulled cable raises no error**: `ASIGetVideoData` only times out, so the app's "NO FRAMES" warning (after 5 s) is what reports it. Control writes then fail with `ERROR_GENERAL_ERROR`. After replugging, refresh, connect and record work without restarting the app.
+- **No HDR mode.**
+
 ## Testing needed
 
-- ZWO ASI camera (ASI678MM) — verify capture and recovery on the current build
-- Player One camera — backend written, awaiting hardware test
+- ZWO ASI camera (ASI678MM) — image content with the cap off
+- Player One camera — backend written, awaiting hardware test (including `POA_HARDWARE_BIN`, switched on at connect)
 - Touptek camera — backend written, awaiting hardware test
 - 16-bit capture mode
 - SER file compatibility with stacking software
 
 ## TODO
 
-- [ ] USB traffic control (currently fixed at 0)
+- [ ] USB traffic control (currently fixed at the fastest setting: QHY 0, ASI 100)
 - [ ] Native HDR through the QHY "Linearity HDR" read mode (needs camera FPGA firmware 24.12.5 or later)
 - [ ] ROI display overlay on live view
 - [ ] Crosshair overlay for focusing
-- [ ] Confirm SDK drop counters on real hardware (ASI678MM via `ASIGetDroppedFrames`; Player One/Touptek untested)
+- [ ] Confirm SDK drop counters on real hardware (Player One/Touptek untested; ASI678MM's `ASIGetDroppedFrames` works and is reported as `frames_lost_sdk`)
 - [ ] SER `LittleEndian=0` interop check: open 16-bit test files in Siril, SER Player and AutoStakkert (0 follows the de-facto convention, opposite to the spec text)
 - [ ] Color camera display support (debayering) — raw Bayer recording already works
 

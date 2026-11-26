@@ -47,6 +47,18 @@ class ROI:
     height: int
 
 
+def centered_roi(sensor_width: int, sensor_height: int, width: int, height: int) -> ROI:
+    """A ``width`` x ``height`` region in the middle of the sensor.
+
+    The corner is rounded down to a multiple of 4: an even offset keeps a
+    colour sensor's Bayer pattern in phase, and multiples of 4 are what the
+    QHY and ZWO cameras were checked with.
+    """
+    x = max(0, (sensor_width - width) // 2) // 4 * 4
+    y = max(0, (sensor_height - height) // 2) // 4 * 4
+    return ROI(x, y, width, height)
+
+
 @dataclass(frozen=True)
 class ParamRange:
     min_val: float

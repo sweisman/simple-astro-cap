@@ -30,6 +30,49 @@ def test_a_capture_failure_during_recording_is_not_reported_as_saved(window):
     assert "usb gone" in txt_path.read_text()
 
 
+def test_the_live_view_is_not_redrawn_for_every_frame_of_a_fast_camera(window, monkeypatch):
+    """Redrawing all 85 frames a second from an ASI678MM (16-bit 1080p) took
+    enough CPU from capture to lose a third of the frames while recording."""
+    import time
+
+    from .conftest import make_frame
+
+    app, win, _ = window
+    drawn = []
+    monkeypatch.setattr(win._live_view, "update_frame", lambda frame: drawn.append(frame))
+    bits = win._camera.get_bit_depth()
+
+    def offer(seq: int) -> None:
+        win._display_bridge.on_frame(make_frame(seq, w=32, h=24, bits=bits))
+        win._on_display_frame()
+
+    win._last_display_time = 0.0
+    for seq in (1001, 1002, 1003):  # three frames in well under a thirtieth of a second
+        offer(seq)
+    assert len(drawn) == 1
+
+    win._last_display_time = time.monotonic() - 0.2  # a slow camera: every frame is shown
+    offer(1004)
+    assert len(drawn) == 2
+
+
+def test_a_smaller_resolution_is_taken_from_the_middle_of_the_sensor(window):
+    """It used to be the top-left corner, away from the optical axis."""
+    app, win, _ = window
+    info, roi = win._camera.get_info(), win._camera.get_roi()
+    assert (roi.width, roi.height) == (32, 24)
+    assert (roi.x, roi.y) == ((info.sensor_width - 32) // 2 // 4 * 4,
+                              (info.sensor_height - 24) // 2 // 4 * 4)
+
+
+def test_a_centred_region_starts_on_a_multiple_of_four_and_full_frame_at_the_origin():
+    from simple_astro_cap.camera.abc import ROI, centered_roi
+
+    assert centered_roi(3856, 2180, 1920, 1080) == ROI(968, 548, 1920, 1080)
+    assert centered_roi(3840, 2160, 3840, 2160) == ROI(0, 0, 3840, 2160)
+    assert centered_roi(64, 48, 100, 100) == ROI(0, 0, 100, 100)  # never negative
+
+
 def test_arrow_keys_cannot_change_binning_while_recording(window):
     app, win, dialogs = window
     panel = win._camera_panel

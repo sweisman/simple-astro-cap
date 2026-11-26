@@ -142,6 +142,13 @@ class PlayerOneCamera(CameraBase):
             log.info("Set default USB bandwidth: 40")
         except PlayerOneError:
             pass
+        # Bin on the sensor where the camera can (as on ZWO; not yet run on a
+        # Player One camera).
+        try:
+            sdk.set_config(poa_id, POAConfig.HARDWARE_BIN, 1)
+            log.info("Hardware binning on")
+        except PlayerOneError:
+            log.info("This camera has no hardware binning")
         try:
             sdk.set_config(poa_id, POAConfig.EXPOSURE, 20000)
             log.info("Set default exposure: 20000us")

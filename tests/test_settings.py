@@ -16,6 +16,11 @@ def settings_file(tmp_path, monkeypatch):
     return tmp_path / "settings.json"
 
 
+def test_a_fresh_install_does_not_clip_the_black_level():
+    """Offset 0 put a QHY5III585M's dark level on the floor (8-bit mean 0.0)."""
+    assert AppSettings().offset == 30.0
+
+
 def test_settings_round_trip(settings_file):
     saved = AppSettings(exposure_us=250.0, gain=12.0, bit_depth=16, session_sequence=41,
                         battery_saver=True, record_queue_mb=2048, output_dir="/data/x")

@@ -95,7 +95,9 @@ def stats(f) -> str:
     if d.dtype == np.uint16:
         low = float((sub & 0xF).astype(bool).mean())
         sat = float((sub >= 65520).mean())
-        s += f" low4_nonzero={low:.3f} sat={sat:.4f} distinct={len(np.unique(sub))}"
+        levels = np.unique(sub)
+        s += (f" low4_nonzero={low:.3f} sat={sat:.4f} distinct={len(levels)} "
+              f"level_step={int(np.gcd.reduce(levels))}")
     else:
         s += f" sat={float((sub >= 255).mean()):.4f}"
     return s
@@ -138,14 +140,16 @@ def grab(cam, secs: float, label: str, tick=None, start: bool = True, stop: bool
         shapes.add(f"{f.width}x{f.height}")
         zero_frames += not f.data.any()
         last = f
+    dropped = getattr(getattr(cam, "_active", None), "sdk_dropped_frames", lambda: None)()
     if stop:
         cam.stop_live()
     n = len(stamps)
     if brief and n >= 2:
         iv = np.diff(np.array(stamps)) / 1e6
         say(f"[{label}] frames={n} fps={1000 / iv.mean():.1f} first_after={t_first:.2f}s "
-            f"first_interval={iv[0]:.0f}ms sizes={sorted(shapes)} all-zero={zero_frames} "
-            f"mean={last.data.mean():.1f}")
+            f"first_interval={iv[0]:.0f}ms max_interval={iv.max():.0f}ms sizes={sorted(shapes)} "
+            f"all-zero={zero_frames} sdk_dropped={dropped}")
+        say("   ", stats(last))
         return last
     if n < 2:
         say(f"[{label}] frames={n} in {secs:.1f}s (first after {t_first})")
@@ -165,7 +169,7 @@ def timed(label: str, fn, *a):
     try:
         r = fn(*a)
         say(f"    {label}: ok in {(time.monotonic() - t0) * 1000:.0f}ms" +
-            (f" -> {r}" if r is not None else ""))
+            (f" -> {r}" if r is not None and not hasattr(r, "data") else ""))
         return r
     except Exception as e:
         say(f"    {label}: {type(e).__name__}: {e} ({(time.monotonic() - t0) * 1000:.0f}ms)")
@@ -245,6 +249,41 @@ def qhy_hdr_controls(sdk, h) -> str:
     return " ".join(out)
 
 
+# --- ZWO specifics ---
+
+def asi_info(cam) -> None:
+    """Everything the ZWO SDK reports about the connected camera."""
+    a = cam._active
+    sdk, cid = a._get_sdk(), a._camera_id
+    lib, ci = sdk._lib, ctypes.c_int
+    say("SDK", sdk.get_sdk_version(), "serial", timed("serial", sdk.get_serial_number, cid))
+    p = a._find_prop_by_id(cid)
+    say("property:", {n: getattr(p, n) for n, _ in p._fields_
+                      if n not in ("Name", "Unused", "SupportedBins", "SupportedVideoFormat")})
+    say("bins:", [b for b in p.SupportedBins if b], "formats:",
+        [f for f in p.SupportedVideoFormat if f != -1][:4])
+    say("roi format (w,h,bin,type):", sdk.get_roi_format(cid), "buffer:", len(a._frame_buf))
+    x, y = ci(), ci()
+    lib.ASIGetStartPos(cid, ctypes.byref(x), ctypes.byref(y))
+    say("start pos:", (x.value, y.value))
+    v = [ci() for _ in range(4)]
+    for fn, names in (("ASIGetGainOffset", "offset_highestDR offset_unity gain_lowestRN offset_lowestRN"),
+                      ("ASIGetLMHGainOffset", "gain_L gain_M gain_H offset_H")):
+        f = getattr(lib, fn)
+        f.argtypes, f.restype = [ci] + [ctypes.POINTER(ci)] * 4, ci
+        ret = f(cid, *[ctypes.byref(i) for i in v])
+        say(f"{fn}: ret={ret}", dict(zip(names.split(), [i.value for i in v])))
+    for i in range(sdk.get_num_controls(cid)):
+        c = sdk.get_control_caps(cid, i)
+        try:
+            val = sdk.get_control_value(cid, c.ControlType)
+        except Exception as e:
+            val = f"error {e}"
+        say(f"    {c.Name.decode()}({c.ControlType}): {c.MinValue}..{c.MaxValue} "
+            f"default={c.DefaultValue} auto={c.IsAutoSupported} writable={c.IsWritable} "
+            f"value={val}")
+
+
 # --- stages ---
 
 def stage_info(args) -> None:
@@ -254,6 +293,20 @@ def stage_info(args) -> None:
     cam.pre_open(cid)
     say("pre-open:", cam.get_pre_open_info())
     connect(cam, cid, bits=args.bits)
+    if type(cam._active).__name__ == "AsiCamera":
+        asi_info(cam)
+        say("bin modes:", cam.get_supported_bin_modes(), "bit depths:",
+            cam.get_supported_bit_depths(), "temperature:", cam.get_sensor_temperature(),
+            "AE:", cam.supports_auto_exposure(), "auto gain:", cam.supports_auto_gain(),
+            "HDR:", cam.supports_hdr())
+        f = grab(cam, args.secs, f"{args.bits}-bit full frame, defaults")
+        if f is not None:
+            preview(f, args.name)
+        say("sdk dropped frames:", cam._active._get_sdk().get_dropped_frames(cam._active._camera_id)
+            if cam._active._camera_id is not None else None)
+        cam.disconnect()
+        say("disconnected")
+        return
     q, sdk, h = qhy_raw(cam)
     say(qhy_versions(sdk, h))
     say("read modes:", qhy_read_modes(sdk, h))
@@ -351,6 +404,7 @@ def stage_roi(args) -> None:
     """
     exp = args.exp or 1_000_000.0
     gain = args.gain if args.gain is not None else 100.0
+    images: list[np.ndarray] = []  # the dark frame behind each hot() call, full frame first
 
     def hot(cam, n: int) -> set[tuple[int, int]]:
         frames = []
@@ -365,6 +419,9 @@ def stage_roi(args) -> None:
         cam.stop_live()
         # The first frame may predate the settings; a pixel must be hot in two.
         m = np.minimum(frames[-2].data, frames[-1].data)
+        images.append(m)
+        say(f"    frames arrived {np.diff([f.capture_mono_ns for f in frames]) / 1e6}"
+            .replace("\n", " ") + " ms apart")
         idx = np.argpartition(m.ravel(), -n)[-n:]
         ys, xs = np.unravel_index(idx, m.shape)
         say(f"    {m.shape[1]}x{m.shape[0]}: median {np.median(m):.0f}, "
@@ -392,18 +449,104 @@ def stage_roi(args) -> None:
                        for dx in range(scale) for dy in range(scale)) for x, y in pixels)
         return f"{hits}/{len(pixels)}"
 
+    def locate(scale: int) -> str:
+        """Where the last dark frame fits the full-frame one, by correlating
+        their fixed pattern; z is the peak's height in standard deviations."""
+        fh, fw = images[0].shape
+        ref = images[0][:fh // scale * scale, :fw // scale * scale].astype(np.float64)
+        ref = ref.reshape(fh // scale, scale, fw // scale, scale).mean(axis=(1, 3))
+        ref = np.clip(ref - np.median(ref), -2000, 2000)
+        img = images[-1].astype(np.float64)
+        img = np.clip(img - np.median(img), -2000, 2000)
+        out = []
+        for name, im in (("as is", img), ("mirrored", img[:, ::-1]),
+                         ("upside down", img[::-1]), ("rotated", img[::-1, ::-1])):
+            pad = np.zeros_like(ref)
+            pad[:im.shape[0], :im.shape[1]] = im
+            c = np.fft.irfft2(np.fft.rfft2(ref) * np.conj(np.fft.rfft2(pad)), s=ref.shape)
+            iy, ix = np.unravel_index(np.argmax(c), c.shape)
+            out.append(f"{name} ({ix * scale},{iy * scale}) z={(c.max() - c.mean()) / c.std():.0f}")
+        return "; ".join(out)
+
     roi_hot = hot(cam, 300)
+    say(f"    best fit: {locate(1)}")
     say(f"[1x1 ROI at {x0},{y0}] hot pixels matching the full frame: "
         f"{score(roi_hot, (x0, y0), 1)} (origin 0,0 would give {score(roi_hot, (0, 0), 1)})")
     cam.set_bin_mode(2)
     r = cam.get_roi()
     binned = hot(cam, 150)
+    say(f"    best fit: {locate(2)}")
     say(f"[2x2, roi {r}] matching with the region kept: {score(binned, (x0, y0), 2)}; "
         f"if the SDK took x,y as unbinned: {score(binned, (r.x, r.y), 2)}; "
         f"if it went to the sensor origin: {score(binned, (0, 0), 2)}")
     cam.set_bin_mode(1)
     back = hot(cam, 300)
     say(f"[back to 1x1, roi {cam.get_roi()}] matching: {score(back, (x0, y0), 1)}")
+    cam.disconnect()
+    say("disconnected")
+
+
+def stage_explat(args) -> None:
+    """Which frame first carries a new exposure? Needs a dark frame (cap on).
+
+    Hot pixels brighten in proportion to exposure, so their mean level above
+    the background says how long each delivered frame was exposed. Each entry
+    printed is that level and the time since the previous frame.
+    """
+    short, long_ = args.pair
+    cam = MultiCamera()
+    cid = find(cam, args.cam)
+    connect(cam, cid, bits=16, roi_wh=args.roi or (1920, 1080))
+    cam.set_gain(args.gain if args.gain is not None else 300.0)
+    cam.set_param(Param.OFFSET, 30.0)
+    cam.set_exposure(1_000_000.0)
+    cam.start_live()
+
+    def nxt():
+        end = time.monotonic() + 10.0
+        while time.monotonic() < end:
+            f = cam.get_live_frame(timeout_ms=100)
+            if f is not None:
+                return f
+        raise SystemExit("no frame within 10 s")
+
+    ref = [nxt() for _ in range(4)]
+    m = np.minimum(ref[-2].data, ref[-1].data)
+    idx = np.argpartition(m.ravel(), -300)[-300:]
+
+    def level(f) -> float:
+        return float(f.data.ravel()[idx].mean() - np.median(f.data[::8, ::8]))
+
+    def follow(n: int) -> str:
+        out, last = [], time.monotonic()
+        for _ in range(n):
+            f = nxt()
+            now = time.monotonic()
+            out.append(f"{level(f):.0f}@{(now - last) * 1000:.0f}ms")
+            last = now
+        return "  ".join(out)
+
+    say(f"hot-pixel level at 1 s: {level(ref[-1]):.0f}")
+    for exp in (long_, short):
+        cam.set_exposure(exp)
+        say(f"settling at {exp / 1000:g} ms: {follow(8)}")
+    for _ in range(args.count):
+        for target in (long_, short):
+            t0 = time.monotonic()
+            cam.set_exposure(target)
+            say(f"  -> {target / 1000:g} ms (call {(time.monotonic() - t0) * 1000:.0f} ms): "
+                f"{follow(5)}")
+    say("alternating, one change per frame (long first):")
+    out, last = [], time.monotonic()
+    for i in range(16):
+        cam.set_exposure(long_ if i % 2 == 0 else short)
+        f = nxt()
+        now = time.monotonic()
+        out.append(f"{level(f):.0f}@{(now - last) * 1000:.0f}")
+        last = now
+    say("    " + "  ".join(out))
+    say("sdk dropped:", getattr(cam._active, "sdk_dropped_frames", lambda: None)())
+    cam.stop_live()
     cam.disconnect()
     say("disconnected")
 
@@ -422,6 +565,12 @@ def stage_seq(args) -> None:
                "g": cam.set_gain, "o": lambda v: cam.set_param(Param.OFFSET, v),
                "b": lambda v: cam.set_bin_mode(int(v)), "s": time.sleep}
     for i, op in enumerate(args.ops.split(",")):
+        if op[0] == "x":  # xTYPE:VALUE, a raw ZWO control (14 high speed, 13 hardware bin)
+            ctrl, _, raw = op[1:].partition(":")
+            a = cam._active
+            a._get_sdk().set_control_value(a._camera_id, int(ctrl), int(raw))
+            say(f"{i}: {op} ok")
+            continue
         kind, val = op[0], float(op[1:] or 0)
         if kind in setters:
             setters[kind](val)
@@ -448,7 +597,9 @@ def stage_params(args) -> None:
     cam.set_exposure(1000.0)
     traffic = cam.get_param_range(Param.USB_TRAFFIC)
     if traffic is not None:
-        for v in sorted({traffic.max_val, 30.0, 10.0, traffic.min_val}, reverse=True):
+        mid = (traffic.min_val + traffic.max_val) // 2
+        for v in sorted({v for v in (traffic.max_val, mid, 30.0, 10.0, traffic.min_val)
+                         if traffic.min_val <= v <= traffic.max_val}, reverse=True):
             cam.set_param(Param.USB_TRAFFIC, v)
             grab(cam, 1.5, f"usb traffic {v:g}, 1 ms")
     say("-- exposure changed while live --")
@@ -672,6 +823,27 @@ def stage_gui(args) -> None:
     pump(0.5)
     say(f"[params] panel gain 100 exposure {panel.get_exposure_us():g} us -> camera gain "
         f"{win._camera.get_gain():g} exposure {win._camera.get_exposure():g}")
+    for box, name in ((panel.auto_exposure_check, "auto exposure"),
+                      (panel.auto_gain_check, "auto gain")):
+        if not (box.isEnabled() and box.isVisible()):
+            say(f"[{name}] not offered")
+            continue
+        box.setChecked(True)
+        pump(4.0)
+        say(f"[{name} on 4s] camera exposure {win._camera.get_exposure():g} gain "
+            f"{win._camera.get_gain():g}; panel exposure {panel.get_exposure_us():g} "
+            f"gain {panel.gain_spin.value():g} -> {status()} {dialogs}")
+        box.setChecked(False)
+        # Back to a short exposure through the panel, as a user would.
+        for _ in range(30):
+            if panel.get_exposure_us() <= 5000:
+                break
+            panel.exposure_spin.setValue(panel.exposure_spin.value() / 2)
+            pump(0.05)
+        panel.gain_spin.setValue(100)
+        pump(2.0)
+        say(f"[{name} off] panel exposure {panel.get_exposure_us():g} -> camera exposure "
+            f"{win._camera.get_exposure():g} gain {win._camera.get_gain():g} -> {status()}")
     panel.bin_combo.setCurrentIndex(1)
     pump(2.0)
     say(f"[bin {panel.bin_combo.currentText()}] {status()} roi={win._camera.get_roi()}")
@@ -748,6 +920,22 @@ def stage_prof(args) -> None:
     settings._SETTINGS_DIR = work
     settings._SETTINGS_FILE = work / "settings.json"
     QMessageBox.critical = QMessageBox.warning = lambda *a, **k: say("DIALOG:", a[2])
+    # Experiments: how much capture rate do these two buy?
+    if args.switch_ms:
+        sys.setswitchinterval(args.switch_ms / 1000)
+    if args.display_fps:
+        draw, last = MainWindow._on_display_frame, [0.0]
+
+        def capped(self) -> None:
+            now = time.monotonic()
+            if now - last[0] >= 1 / args.display_fps:
+                last[0] = now
+                draw(self)
+            elif (f := self._display_bridge.take()) is not None:
+                self._latest_seq = f.sequence
+
+        MainWindow._on_display_frame = capped
+    say(f"switch interval {sys.getswitchinterval() * 1000:g} ms, display cap {args.display_fps}")
     app = QApplication.instance() or QApplication([])
     win = MainWindow(MultiCamera())
     win.resize(1400, 900)
@@ -964,7 +1152,8 @@ def stage_unplug(args) -> None:
 
 STAGES = {"gui": stage_gui, "prof": stage_prof, "roi": stage_roi, "unplug": stage_unplug,
           "info": stage_info, "live": stage_live, "reconnect": stage_reconnect,
-          "params": stage_params, "hdr": stage_hdr, "cycle": stage_cycle, "seq": stage_seq}
+          "params": stage_params, "hdr": stage_hdr, "cycle": stage_cycle, "seq": stage_seq,
+          "explat": stage_explat}
 
 
 def main() -> None:
@@ -991,6 +1180,8 @@ def main() -> None:
     ap.add_argument("--wait", type=float, default=0.0,
                     help="unplug: seconds to wait for the camera to be plugged in first")
     ap.add_argument("--count", type=int, default=8, help="cycle: live start/stop cycles")
+    ap.add_argument("--pair", type=lambda s: tuple(float(v) for v in s.split(",")),
+                    default=(10_000.0, 200_000.0), help="explat: short,long exposure in us")
     ap.add_argument("--delay", type=float, default=0.0, help="cycle: pause after each stop")
     ap.add_argument("--retraffic", action="store_true",
                     help="cycle: set USB traffic again before each start")
@@ -1000,6 +1191,10 @@ def main() -> None:
                     help="params: also try out-of-range values, from gain,offset,cooler")
     ap.add_argument("--name", default=None, help="preview file stem")
     ap.add_argument("--out", type=Path, default=OUT)
+    ap.add_argument("--switch-ms", type=float, default=None,
+                    help="prof: Python thread switch interval to try, ms")
+    ap.add_argument("--display-fps", type=float, default=None,
+                    help="prof: cap the live view's redraw rate")
     ap.add_argument("--watchdog", type=float, default=100.0,
                     help="dump stacks and exit after this many seconds")
     args = ap.parse_args()

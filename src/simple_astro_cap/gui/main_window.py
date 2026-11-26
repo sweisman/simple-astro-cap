@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from simple_astro_cap.camera.abc import CameraBase, Frame, Param, ROI
+from simple_astro_cap.camera.abc import CameraBase, Frame, Param, ROI, centered_roi
 from simple_astro_cap.camera.multi import CameraBusyError
 from simple_astro_cap.gui import shortcuts as sc
 from simple_astro_cap.gui.camera_panel import CameraPanel
@@ -57,6 +57,8 @@ _RECORD_DRAIN_TIMEOUT_S = 10.0
 # A running camera silent for this long (or three exposures, if longer) is
 # called out in the status bar.
 _STALL_WARN_S = 5.0
+# Shortest time between two redraws of the live view (30 a second).
+_DISPLAY_INTERVAL_S = 1 / 30
 
 
 class MainWindow(QMainWindow):
@@ -407,7 +409,14 @@ class MainWindow(QMainWindow):
                 self._camera.set_connect_bit_depth(bit_depth)
             if hasattr(self._camera, 'set_connect_roi') and resolution:
                 roi_w, roi_h = resolution
-                self._camera.set_connect_roi(ROI(0, 0, roi_w, roi_h))
+                # A smaller resolution is the middle of the sensor, on the
+                # optical axis, not its top-left corner.
+                info = getattr(self._camera, "get_pre_open_info", lambda: None)()
+                if info is not None:
+                    roi = centered_roi(info.sensor_width, info.sensor_height, roi_w, roi_h)
+                else:
+                    roi = ROI(0, 0, roi_w, roi_h)
+                self._camera.set_connect_roi(roi)
 
             self._camera.connect(cam_id)
         except Exception as e:
@@ -605,13 +614,19 @@ class MainWindow(QMainWindow):
         # so count acquisition rate from the sequence, not from paints.
         self._latest_seq = frame.sequence
 
-        # Battery saver: skip display updates to ~1 fps while recording
+        # Redraw no faster than a screen can show. Drawing every frame of a
+        # fast camera takes CPU that capture needs: with an ASI678MM at 85 fps
+        # (16-bit 1080p) the GUI thread spent about 60% of its time redrawing,
+        # and 30-40% at 30 redraws a second. Battery saver: ~1 fps while
+        # recording.
+        interval = _DISPLAY_INTERVAL_S
         if (self._recorder is not None
                 and self._recording_panel.battery_saver_check.isChecked()):
-            now = time.monotonic()
-            if now - self._last_display_time < 1.0:
-                return
-            self._last_display_time = now
+            interval = 1.0
+        now = time.monotonic()
+        if now - self._last_display_time < interval:
+            return
+        self._last_display_time = now
 
         # Histogram on full-res data, every Nth frame
         if self._histogram_check.isChecked():
