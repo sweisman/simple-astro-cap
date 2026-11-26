@@ -133,12 +133,17 @@ class ToupcamCamera(CameraBase):
         except ToupcamError:
             pass
 
-        # Get resolution
-        w, h = sdk.get_size(self._handle)
-        if self._pending_roi:
-            self._roi = self._pending_roi
-        else:
-            self._roi = ROI(0, 0, w, h)
+        # The frame size is whatever the SDK says it is. A requested ROI is not
+        # sent to the camera here, and PullImage is never told the buffer
+        # length, so sizing the buffer from the request would let the SDK
+        # write past its end.
+        self._sync_size(sdk)
+        requested = self._pending_roi
+        if requested and (requested.width, requested.height) != (
+                self._roi.width, self._roi.height):
+            log.warning("Requested %dx%d is not applied; camera delivers %dx%d",
+                        requested.width, requested.height,
+                        self._roi.width, self._roi.height)
 
         # Cache parameter ranges
         try:
@@ -150,10 +155,6 @@ class ToupcamCamera(CameraBase):
         except ToupcamError:
             self._gain_range = None
 
-        # Allocate frame buffer
-        bpp = 2 if self._bit_depth == 16 else 1
-        buf_size = self._roi.width * self._roi.height * bpp
-        self._frame_buf = (ctypes.c_uint8 * buf_size)()
         self._frame_seq = 0
 
         # Set default exposure
@@ -208,7 +209,8 @@ class ToupcamCamera(CameraBase):
         self._require_connected()
         sdk = self._get_sdk()
         max_bits = sdk.get_max_bit_depth(self._handle)
-        if max_bits >= 16:
+        # 10/12/14-bit sensors deliver their data in 16-bit containers too.
+        if max_bits > 8:
             return [8, 16]
         return [8]
 
@@ -274,8 +276,17 @@ class ToupcamCamera(CameraBase):
 
     def set_roi(self, roi: ROI) -> None:
         self._require_connected()
-        self._roi = roi
-        self._get_sdk().put_size(self._handle, roi.width, roi.height)
+        sdk = self._get_sdk()
+        try:
+            sdk.put_size(self._handle, roi.width, roi.height)
+        finally:
+            self._sync_size(sdk)
+
+    def _sync_size(self, sdk) -> None:
+        """Adopt the SDK's current frame size; buffer has room for 16-bit."""
+        w, h = sdk.get_size(self._handle)
+        self._roi = ROI(0, 0, w, h)
+        self._frame_buf = (ctypes.c_uint8 * (w * h * 2))()
 
     def get_roi(self) -> ROI:
         self._require_connected()

@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 
 from .abc import CameraBase, CameraInfo, Frame, Param, ParamRange, ROI
 
 log = logging.getLogger(__name__)
+
+# How long a camera call waits for an SDK call already in progress on another
+# thread. Far longer than any healthy call: past it, the SDK is taken as hung.
+_CALL_TIMEOUT_S = 5.0
+# The same, for a once-a-second display poll: not worth any visible wait.
+_POLL_WAIT_S = 0.02
+
+
+class CameraBusyError(RuntimeError):
+    """The SDK is still inside an earlier call, so this one was not made."""
 
 
 class MultiCamera(CameraBase):
@@ -26,6 +37,7 @@ class MultiCamera(CameraBase):
         self._lock = threading.RLock()
         # Pure-state getters (is_connected, get_roi, ...) stay unlocked so the
         # GUI never blocks behind the worker's frame wait.
+        self._stuck = False  # a caller waited out _CALL_TIMEOUT_S; cleared on release
 
         # Try to load each backend; skip unavailable ones
         self._try_add_backend("QHY", self._make_qhy)
@@ -63,6 +75,31 @@ class MultiCamera(CameraBase):
             log.info("Loaded %s backend", name)
         except Exception as e:
             log.debug("Skipping %s backend: %s", name, e)
+
+    @contextlib.contextmanager
+    def _sdk(self, wait: float | None = None):
+        """Serialise one SDK call, without waiting forever behind a hung one.
+
+        A vendor call that never returns (a camera unplugged mid-transfer)
+        holds the lock for good. Waiting for it unconditionally froze the
+        window, including its close button. Once one caller has waited out
+        the full timeout, later ones fail at once until the lock is released.
+        """
+        if wait is None:
+            wait = 0.0 if self._stuck else _CALL_TIMEOUT_S
+        acquired = (self._lock.acquire(timeout=wait) if wait > 0
+                    else self._lock.acquire(blocking=False))
+        if not acquired:
+            if wait >= _CALL_TIMEOUT_S and not self._stuck:
+                self._stuck = True
+                log.error("Camera SDK did not answer within %.0f s; treating it as hung",
+                          _CALL_TIMEOUT_S)
+            raise CameraBusyError("Camera is busy or not responding")
+        try:
+            yield
+        finally:
+            self._stuck = False
+            self._lock.release()
 
     # --- Discovery ---
 
@@ -123,10 +160,13 @@ class MultiCamera(CameraBase):
         self._active = backend
 
     def disconnect(self) -> None:
-        with self._lock:
+        with self._sdk():
             if self._active:
-                self._active.disconnect()
-                self._active = None
+                try:
+                    self._active.disconnect()
+                finally:
+                    # Never keep routing calls to a backend we tried to close.
+                    self._active = None
 
     def is_connected(self) -> bool:
         return self._active is not None and self._active.is_connected()
@@ -135,15 +175,15 @@ class MultiCamera(CameraBase):
         return self._active.get_info()
 
     def get_param_range(self, param: Param) -> ParamRange | None:
-        with self._lock:
+        with self._sdk():
             return self._active.get_param_range(param)
 
     def get_supported_bin_modes(self) -> list[int]:
-        with self._lock:
+        with self._sdk():
             return self._active.get_supported_bin_modes()
 
     def get_supported_bit_depths(self) -> list[int]:
-        with self._lock:
+        with self._sdk():
             return self._active.get_supported_bit_depths()
 
     def supports_auto_exposure(self) -> bool:
@@ -156,96 +196,103 @@ class MultiCamera(CameraBase):
         return self._active.auto_exposure_gain_coupled() if self._active else False
 
     def set_auto_exposure(self, enabled: bool) -> None:
-        with self._lock:
+        with self._sdk():
             self._active.set_auto_exposure(enabled)
 
     def set_auto_gain(self, enabled: bool) -> None:
-        with self._lock:
+        with self._sdk():
             self._active.set_auto_gain(enabled)
 
     def get_auto_exposure(self) -> bool:
-        with self._lock:
+        with self._sdk():
             return self._active.get_auto_exposure() if self._active else False
 
     def get_auto_gain(self) -> bool:
-        with self._lock:
+        with self._sdk():
             return self._active.get_auto_gain() if self._active else False
 
     def get_sensor_temperature(self) -> float | None:
-        with self._lock:
+        # Only ever a status-bar poll: raise CameraBusyError rather than make
+        # the GUI wait behind a frame transfer for a number it shows anyway.
+        with self._sdk(wait=_POLL_WAIT_S):
             return self._active.get_sensor_temperature() if self._active else None
 
     def supports_hdr(self) -> bool:
         return self._active.supports_hdr() if self._active else False
 
     def set_hdr(self, enabled: bool) -> None:
-        with self._lock:
+        with self._sdk():
             self._active.set_hdr(enabled)
 
     def get_hdr(self) -> bool:
-        with self._lock:
+        with self._sdk():
             return self._active.get_hdr() if self._active else False
 
     def set_exposure(self, microseconds: float) -> None:
-        with self._lock:
+        with self._sdk():
             self._active.set_exposure(microseconds)
 
     def get_exposure(self) -> float:
-        with self._lock:
+        with self._sdk():
             return self._active.get_exposure()
 
     def set_gain(self, value: float) -> None:
-        with self._lock:
+        with self._sdk():
             self._active.set_gain(value)
 
     def get_gain(self) -> float:
-        with self._lock:
+        with self._sdk():
             return self._active.get_gain()
 
     def set_bin_mode(self, bin_factor: int) -> None:
-        with self._lock:
+        with self._sdk():
             self._active.set_bin_mode(bin_factor)
 
     def get_bin_mode(self) -> int:
         return self._active.get_bin_mode()
 
     def set_roi(self, roi: ROI) -> None:
-        with self._lock:
+        with self._sdk():
             self._active.set_roi(roi)
 
     def get_roi(self) -> ROI:
         return self._active.get_roi()
 
     def set_bit_depth(self, bit_depth: int) -> None:
-        with self._lock:
+        with self._sdk():
             self._active.set_bit_depth(bit_depth)
 
     def get_bit_depth(self) -> int:
         return self._active.get_bit_depth()
 
     def set_param(self, param: Param, value: float) -> None:
-        with self._lock:
+        with self._sdk():
             self._active.set_param(param, value)
 
     def get_param(self, param: Param) -> float:
-        with self._lock:
+        with self._sdk():
             return self._active.get_param(param)
 
     def capture_single(self) -> Frame:
-        with self._lock:
+        with self._sdk():
             return self._active.capture_single()
 
     def start_live(self) -> None:
-        with self._lock:
+        with self._sdk():
             self._active.start_live()
 
     def stop_live(self) -> None:
-        with self._lock:
+        with self._sdk():
             self._active.stop_live()
 
     def get_live_frame(self, timeout_ms: int = 1000) -> Frame | None:
+        # The capture thread waits its turn however long that takes: it has
+        # nothing else to do, and giving up would end live view.
         with self._lock:
-            return self._active.get_live_frame(timeout_ms=timeout_ms)
+            try:
+                return self._active.get_live_frame(timeout_ms=timeout_ms)
+            finally:
+                self._stuck = False
 
     def is_live(self) -> bool:
         return self._active is not None and self._active.is_live()

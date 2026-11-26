@@ -28,6 +28,15 @@ _DAMPING = 0.5
 # Dead zone: skip adjustment if measured is within this fraction of target.
 _DEAD_ZONE = 0.05
 
+# Largest change in one step: a stop either way. One black frame (a cloud, a
+# slewing mount, a cap left on) otherwise asks for thousands of times the
+# exposure in a single step.
+_MAX_STEP = 2.0
+
+# Never lengthen the exposure past this. The loop only sees one frame per
+# exposure, so beyond it neither the loop nor live view comes back on its own.
+MAX_EXPOSURE_US = 2_000_000.0
+
 
 class SoftwareAutoExposure(FrameConsumer):
     """Adjusts camera exposure based on frame brightness.
@@ -65,17 +74,20 @@ class SoftwareAutoExposure(FrameConsumer):
 
         ratio = target / measured
         adjustment = 1.0 + _DAMPING * (ratio - 1.0)
+        adjustment = max(1.0 / _MAX_STEP, min(adjustment, _MAX_STEP))
 
-        current_us = self._camera.get_exposure()
-        new_us = current_us * adjustment
+        # Every camera call can fail (SDK error, camera busy or gone); this
+        # runs on the capture thread, where a failure must cost one step only.
+        try:
+            current_us = self._camera.get_exposure()
+            new_us = min(current_us * adjustment, MAX_EXPOSURE_US)
 
-        # Clamp to camera's exposure range
-        exp_range = self._camera.get_param_range(Param.EXPOSURE)
-        if exp_range is not None:
-            new_us = max(exp_range.min_val, min(new_us, exp_range.max_val))
+            # Clamp to camera's exposure range
+            exp_range = self._camera.get_param_range(Param.EXPOSURE)
+            if exp_range is not None:
+                new_us = max(exp_range.min_val, min(new_us, exp_range.max_val))
 
-        if new_us != current_us:
-            try:
+            if new_us != current_us:
                 self._camera.set_exposure(new_us)
-            except Exception:
-                log.debug("Software auto-exposure: failed to set exposure", exc_info=True)
+        except Exception:
+            log.debug("Software auto-exposure: step failed", exc_info=True)

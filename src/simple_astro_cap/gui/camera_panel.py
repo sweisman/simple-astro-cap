@@ -295,6 +295,8 @@ class CameraPanel(QGroupBox):
         if self._focus_idx < 0:
             return
         field = self._fields[self._focus_idx]
+        if not self._is_field_navigable(field):
+            return  # locked since it was focused (e.g. binning while recording)
         w = field.widget
 
         if field.name == "exposure":
@@ -318,6 +320,8 @@ class CameraPanel(QGroupBox):
         if self._focus_idx < 0:
             return
         field = self._fields[self._focus_idx]
+        if not self._is_field_navigable(field):
+            return  # locked since it was focused (e.g. binning while recording)
         w = field.widget
 
         if field.name == "exposure":
@@ -390,8 +394,19 @@ class CameraPanel(QGroupBox):
                 self.exposure_unit_combo.setCurrentIndex(i)
                 break
 
-        # Set decimals and range per unit. Range allows hitting 0 at the
-        # bottom so _on_exposure_changed can detect and trigger unit switch.
+        self.format_exposure_spin(unit)
+        self.exposure_spin.setValue(display_val)
+
+        self.exposure_spin.blockSignals(False)
+        self.exposure_unit_combo.blockSignals(False)
+
+        # Emit the change
+        us = unit.to_us(display_val)
+        self.exposure_changed.emit(us)
+
+    def format_exposure_spin(self, unit: ExposureUnit) -> None:
+        """Decimals and range for a unit. The range reaches 0 at the bottom
+        so _on_exposure_changed can detect it and switch unit."""
         if unit == ExposureUnit.MICROSECONDS:
             self.exposure_spin.setDecimals(0)
             self.exposure_spin.setRange(0, 1000)
@@ -401,14 +416,6 @@ class CameraPanel(QGroupBox):
         elif unit == ExposureUnit.SECONDS:
             self.exposure_spin.setDecimals(2)
             self.exposure_spin.setRange(0, 60000000)
-        self.exposure_spin.setValue(display_val)
-
-        self.exposure_spin.blockSignals(False)
-        self.exposure_unit_combo.blockSignals(False)
-
-        # Emit the change
-        us = unit.to_us(display_val)
-        self.exposure_changed.emit(us)
 
     def _set_focus(self, idx: int) -> None:
         """Set focus to field at index, updating label styling."""

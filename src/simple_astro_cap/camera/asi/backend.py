@@ -170,7 +170,11 @@ class AsiCamera(CameraBase):
 
     def disconnect(self) -> None:
         if self._live:
-            self.stop_live()
+            try:
+                self.stop_live()
+            except Exception as e:
+                # An unplugged camera cannot be stopped; it must still be closed.
+                log.warning("Stopping the stream before closing failed: %s", e)
         if self._camera_id is not None:
             try:
                 self._get_sdk().close_camera(self._camera_id)
@@ -328,7 +332,8 @@ class AsiCamera(CameraBase):
         if self._info:
             w = self._info.sensor_width // bin_factor
             h = self._info.sensor_height // bin_factor
-            roi = ROI(0, 0, w, h)
+            # ASISetROIFormat: "Make sure iWidth%8 == 0 ... iHeight%2 == 0".
+            roi = ROI(0, 0, w - w % 8, h - h % 2)
         else:
             roi = self._roi
         self._apply_roi_format(roi, bin_factor)
@@ -345,17 +350,18 @@ class AsiCamera(CameraBase):
     def _apply_roi_format(self, roi: ROI, bin_factor: int) -> None:
         """Push ROI/bin to the SDK, then commit state and resize the buffer.
 
-        State is only updated after the SDK accepts the change, so a failed
-        call can't leave a buffer that no longer matches the sensor output.
+        State follows the SDK: nothing changes if it rejects the format, and
+        once it has accepted one the buffer matches that size even if the
+        start position is then refused.
         """
         sdk = self._get_sdk()
         img_type = ImgType.RAW16 if self._bit_depth == 16 else ImgType.RAW8
         sdk.set_roi_format(self._camera_id, roi.width, roi.height, bin_factor, img_type)
-        sdk.set_start_pos(self._camera_id, roi.x, roi.y)
         self._roi = roi
         self._bin_mode = bin_factor
         bpp = 2 if self._bit_depth == 16 else 1
         self._frame_buf = (ctypes.c_uint8 * (roi.width * roi.height * bpp))()
+        sdk.set_start_pos(self._camera_id, roi.x, roi.y)
 
     def get_roi(self) -> ROI:
         self._require_connected()
@@ -410,8 +416,10 @@ class AsiCamera(CameraBase):
     def stop_live(self) -> None:
         if not self._live:
             return
-        self._get_sdk().stop_video_capture(self._camera_id)
+        # Not streaming afterwards even if the SDK call fails (camera removed):
+        # a stale flag would make every later stop, close and restart misfire.
         self._live = False
+        self._get_sdk().stop_video_capture(self._camera_id)
         log.info("Live streaming stopped")
 
     def get_live_frame(self, timeout_ms: int = 200) -> Frame | None:

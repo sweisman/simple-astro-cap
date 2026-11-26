@@ -14,17 +14,17 @@ Most astronomy camera applications are designed for full astrophotography setups
 - **Smart exposure stepping** — automatic unit switching (µs ±10, ms ±0.25/±1, s ±0.25) with seamless transitions at boundaries; finer 0.25ms steps in the 1–10ms range
 - **Portrait/landscape orientation** — rotates the live view only; recordings and snapshots always keep native sensor orientation (so Bayer metadata stays valid)
 - **PNG/TIFF, SER, and MKV recording** — single-frame snapshots (PNG or TIFF), multi-frame sequences, or lossless video
-- **SER file format** — standard free-astro.org format with per-frame capture timestamps and metadata, compatible with stacking software like AutoStakkert and RegiStax
-- **MKV video** — lossless FFV1 encoding via ffmpeg (8/16-bit mono, metadata embedded); `mkvmerge` applies each frame's real capture time, and the timestamps are also kept in a `.timestamps.txt` sidecar
+- **SER file format** — standard free-astro.org format with per-frame capture timestamps and metadata, compatible with stacking software like AutoStakkert and RegiStax. The header's frame count is brought up to date every 2 s while recording, so a crash or power cut still leaves a readable file; its timestamps are then in a `.timestamps.partial` sidecar (deleted once a recording finishes normally)
+- **MKV video** — lossless FFV1 encoding via ffmpeg (8/16-bit mono, metadata embedded); `mkvmerge` applies each frame's real capture time (to the microsecond), and the timestamps are also written frame by frame to a `.timestamps.txt` sidecar, so they survive a crash
 - **Capture timestamps** — every frame is stamped (monotonic + UTC) the moment the SDK hands it over, before any disk I/O; SER trailers, PNG `CaptureUTC` and MKV timestamps all use that stamp. It marks readout completion as seen by the host, not exposure midpoint
 - **Recording limits** — set time (seconds), frame count, or both; when both are set, FPS is derived automatically to fit frames into the time window
-- **Session metadata** — each recording session writes a `.txt` summary (start/end time, frames, FPS, exposure, gain, etc.)
+- **Session metadata** — each recording session writes a `.txt` summary (start/end time, why it stopped, first/last frame UTC, frames, FPS, exposure, gain, etc.)
 - **8-bit and 16-bit capture** — selectable before connecting
 - **Binning support** — 1x1 (default), 2x2 depending on camera capabilities, with safe stop/restart cycle
 - **Offset (black level) control** — ADC offset persisted across sessions; range set per camera
 - **Sensor temperature** — live readout in the status bar (when supported by camera)
 - **Hardware auto-exposure/gain** — enabled when the camera supports it; greyed out otherwise
-- **Software auto-exposure** — always available; adjusts exposure based on frame brightness with proportional control; mutually exclusive with hardware auto
+- **Software auto-exposure** — always available; adjusts exposure based on frame brightness with proportional control, by at most one stop per step and never beyond 2 s; mutually exclusive with hardware auto
 - **HDR** — checkbox shown whenever the selected camera has native sensor HDR (QHY IMX585 bodies such as QHY5III585 and MiniCam8), enabled only when connected in 16-bit mode with 1x1 binning and hardware auto-exposure/gain off; while HDR is on, binning and the hardware auto controls are locked. A live sensor mode that applies to view, recordings and snaps; shown as an `HDR` badge in the status bar, `hdr: hardware` in the session `.txt`, and `Hdr=hardware` in snapshot metadata. Intended for planet-plus-stars fields (e.g. Mars parallax plate solving)
 - **Brightness/contrast controls** — display-only adjustments (keyboard B/C to focus, left/right to adjust)
 - **Histogram** — toggleable live histogram in sidebar
@@ -33,6 +33,7 @@ Most astronomy camera applications are designed for full astrophotography setups
 - **Frame loss accounting** — losses are counted where they happen and reported in the status bar (`LOST n`) and session `.txt`: inside the SDK/camera (ASI `ASIGetDroppedFrames`, Touptek SDK frame-sequence gaps, Player One `POAGetDroppedImagesCount`; `n/a` for QHY, whose SDK exposes no counter), record-queue overflow (disk not keeping up), and host-side sequence gaps
 - **Record queue** — recorders run on their own writer thread behind a bounded RAM queue (`record_queue_mb` in settings, default 1024), so disk stalls never stop camera polling; on stop, queued frames are flushed before the file is closed
 - **Recording failure handling** — free space is checked before and during recording (stops cleanly below 512 MB); a write error (e.g. disk full) stops the recording, finalises the file with the frames already written, and shows an error dialog
+- **Unresponsive camera handling** — a running camera that stops delivering frames (unplugged, wedged) is called out in the status bar (`NO FRAMES for n s`) and noted in the session `.txt`, without ending the recording; if the SDK itself hangs, camera controls fail instead of freezing the window, and closing offers "quit anyway"
 - **Raw Bayer metadata** — color cameras record raw (un-debayered) data with correct Bayer pattern metadata in SER headers, PNG/TIFF tags, MKV metadata, and session summaries; stacking software can debayer after the fact
 - **Viewport downsampling** — automatic decimation at all sub-100% zoom levels for efficient display
 - **Simulator backend** — test the GUI without a physical camera (`--sim` flag)
@@ -76,7 +77,7 @@ python run.py --sim
 | `C` | Focus contrast control |
 | `Up` / `Down` | Navigate to previous / next field |
 | `Left` / `Right` | Decrease / increase focused value |
-| `Space` | Snapshot the next frame acquired after the keypress (PNG/TIFF) |
+| `Space` | Snapshot the next frame acquired after the keypress (PNG/TIFF); not while recording |
 | `R` | Start / stop recording |
 | `Ctrl+X` | Toggle auto-exposure |
 | `Ctrl+G` | Toggle auto-gain |
@@ -147,13 +148,13 @@ src/simple_astro_cap/
 ```
 {output_dir}/
   snapshots/
-    YYYY-MM-DD-HH:MM:SS-NNNNNN.png
+    YYYY-MM-DD-HHMMSS-NNNNNN.png
   sessions/
     YYYY-MM-DD/
-      YYYY-MM-DD-HH:MM:SS-NNNNNN.ser   (+ .txt)
-      YYYY-MM-DD-HH:MM:SS-NNNNNN.mkv   (+ .txt)
-      YYYY-MM-DD-HH:MM:SS-NNNNNN/      (PNG session dir)
-        YYYY-MM-DD-HH:MM:SS-MMMMMM-NNNNNN.png  (MMMMMM=start seq)
+      YYYY-MM-DD-HHMMSS-NNNNNN.ser   (+ .txt)
+      YYYY-MM-DD-HHMMSS-NNNNNN.mkv   (+ .txt)
+      YYYY-MM-DD-HHMMSS-NNNNNN/      (PNG session dir)
+        YYYY-MM-DD-HHMMSS-MMMMMM-NNNNNN.png  (MMMMMM=start seq)
         session.txt
 ```
 

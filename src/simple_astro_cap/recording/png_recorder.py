@@ -66,14 +66,13 @@ class PngRecorder(RecorderBase):
 
     def _write_frame(self, frame: Frame) -> None:
         seq = self._start_sequence + self._count
-        timestamp = datetime.fromtimestamp(frame.capture_utc_ns / 1e9).strftime("%Y-%m-%d-%H:%M:%S")
+        timestamp = datetime.fromtimestamp(frame.capture_utc_ns / 1e9).strftime("%Y-%m-%d-%H%M%S")
         filename = f"{timestamp}-{self._start_sequence:06d}-{seq:06d}.png"
         filepath = self._output_dir / filename  # type: ignore[operator]
 
-        if frame.bit_depth <= 8:
-            img = Image.fromarray(frame.data, mode="L")
-        else:
-            img = Image.fromarray(frame.data, mode="I;16")  # already uint16
+        # No mode= argument: Pillow infers L from uint8 and I;16 from uint16,
+        # and Pillow 13 rejects an explicit mode="I;16" outright.
+        img = Image.fromarray(frame.data)
 
         meta = PngInfo()
         meta.add_text("Software", "Simple Astro Cap")

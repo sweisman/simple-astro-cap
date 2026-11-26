@@ -40,7 +40,8 @@ die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 note() { SUMMARY+=("$*"); }
 
 usage() {
-    sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^#\s\?//'
+    # The leading comment block, and nothing after it.
+    awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
     exit 0
 }
 
@@ -204,7 +205,9 @@ fetch_manual() {
     fi
 
     local archive
-    archive="$(find "$CACHE_DIR" -maxdepth 1 -iname "$pattern" -print -quit 2>/dev/null || true)"
+    # -type f: the unpack directory left by an earlier run (vendor-cache/playerone) also
+    # matches the pattern, and is not an archive.
+    archive="$(find "$CACHE_DIR" -maxdepth 1 -type f -iname "$pattern" -print -quit 2>/dev/null || true)"
 
     if [[ -z "$archive" ]]; then
         warn "$name has no automatable download."
@@ -225,10 +228,23 @@ fetch_manual() {
         *) die "Don't know how to unpack $archive" ;;
     esac
 
-    local so
-    so="$(find "$work" -name "$soname*" -type f -path '*64*' -print -quit)"
-    [[ -n "$so" ]] || so="$(find "$work" -name "$soname*" -type f -print -quit)"
-    [[ -n "$so" ]] || die "$soname not found inside $(basename "$archive")"
+    # Vendor SDKs carry one library per architecture (x64, x86, arm32, arm64, ...). Take
+    # the host's by directory name: a loose "*64*" matches arm64 as readily as x64.
+    local arch_dir="" so=""
+    case "$(uname -m)" in
+        x86_64)  arch_dir="x64" ;;
+        aarch64) arch_dir="arm64" ;;
+    esac
+    if [[ -n "$arch_dir" ]]; then
+        so="$(find "$work" -name "$soname*" -type f -path "*/$arch_dir/*" -print -quit)"
+    fi
+    if [[ -z "$so" ]]; then
+        # No per-architecture layout: only an unambiguous single library is safe to take.
+        local -a candidates
+        mapfile -t candidates < <(find "$work" -name "$soname*" -type f)
+        [[ ${#candidates[@]} -eq 1 ]] && so="${candidates[0]}"
+    fi
+    [[ -n "$so" ]] || die "No $soname for $(uname -m) found inside $(basename "$archive")"
 
     cp -a "$so" "$LIB_DIR/$soname"
     note "$(printf '%-10s' "$name:")$soname (from $(basename "$archive"))"

@@ -3,49 +3,17 @@ from __future__ import annotations
 import threading
 import time
 
+import numpy as np
 import pytest
+from PIL import Image
 
 pytest.importorskip("PySide6")
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QKeyEvent
-from PySide6.QtWidgets import QApplication, QMessageBox
 
-from simple_astro_cap import settings
-from simple_astro_cap.camera.sim.backend import SimCamera
-from simple_astro_cap.gui.main_window import MainWindow
 from simple_astro_cap.recording.png_recorder import PngRecorder
 
-
-def wait_for(app, predicate):
-    deadline = time.monotonic() + 3
-    while not predicate() and time.monotonic() < deadline:
-        app.processEvents()
-        time.sleep(0.005)
-    assert predicate()
-
-
-@pytest.fixture
-def window(tmp_path, monkeypatch):
-    app = QApplication.instance() or QApplication([])
-    monkeypatch.setattr(settings, "_SETTINGS_DIR", tmp_path)
-    monkeypatch.setattr(settings, "_SETTINGS_FILE", tmp_path / "settings.json")
-    dialogs = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda *args: dialogs.append(args[2]))
-    monkeypatch.setattr(QMessageBox, "warning", lambda *args: dialogs.append(args[2]))
-    win = MainWindow(SimCamera())
-    win._recording_panel.output_dir_edit.setText(str(tmp_path / "captures"))
-    win._recording_panel.format_combo.setCurrentText("PNG")
-    panel = win._camera_panel
-    panel.camera_combo.setCurrentIndex(1)
-    panel.resolution_combo.addItem("32x24 test", (32, 24))
-    panel.resolution_combo.setCurrentIndex(panel.resolution_combo.count() - 1)
-    win._on_connect()
-    yield app, win, dialogs
-    if win._recorder is not None:
-        win._finish_recording()
-        wait_for(app, lambda: win._recorder is None)
-    win.close()
-    app.processEvents()
+from .conftest import make_frame, wait_for
 
 
 @pytest.mark.parametrize("action", ["stop", "disconnect", "close"])
@@ -115,6 +83,18 @@ def test_duration_stops_even_without_incoming_frames(window, monkeypatch):
     wait_for(app, lambda: win._recorder is None)
     assert "Time limit reached" in win._status_rec.text()
     assert not dialogs
+
+
+@pytest.mark.parametrize("snap_format", ["PNG", "TIFF"])
+@pytest.mark.parametrize("bits", [8, 16])
+def test_snapshot_file_holds_the_exact_pixels(window, snap_format, bits):
+    app, win, dialogs = window
+    win._recording_panel.snap_format_combo.setCurrentText(snap_format)
+    frame = make_frame(7, w=32, h=24, bits=bits)
+    name = win._write_snapshot(frame, "snap", {})
+    saved = np.array(Image.open(win._recording_panel.output_dir / "snapshots" / name))
+    assert saved.dtype == frame.data.dtype
+    assert np.array_equal(saved, frame.data)
 
 
 def test_finalization_error_never_claims_saved(window, monkeypatch):

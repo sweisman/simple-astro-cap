@@ -18,7 +18,7 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-from .constants import QHYCCD_SUCCESS
+from .constants import QHYCCD_ERROR, QHYCCD_SUCCESS
 
 
 class QhyError(RuntimeError):
@@ -308,7 +308,11 @@ class QhySdk:
             raise QhyError(f"SetQHYCCDParam({control_id})", ret)
 
     def get_param(self, handle: _Handle, control_id: int) -> float:
-        return self._lib.GetQHYCCDParam(handle, c_uint32(control_id))
+        value = self._lib.GetQHYCCDParam(handle, c_uint32(control_id))
+        # The SDK reports failure in-band: QHYCCD_ERROR converted to double.
+        if value == QHYCCD_ERROR:
+            raise QhyError(f"GetQHYCCDParam({control_id})", QHYCCD_ERROR)
+        return value
 
     def get_param_min_max_step(
         self, handle: _Handle, control_id: int

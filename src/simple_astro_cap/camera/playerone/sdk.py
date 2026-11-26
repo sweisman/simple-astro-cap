@@ -290,3 +290,12 @@ class PlayerOneSdk:
                      self._lib.POAGetConfig(cam_id, int(config_id),
                                             ctypes.byref(val), ctypes.byref(is_auto)))
         return val.intValue, bool(is_auto.value)
+
+    def get_config_float(self, cam_id: int, config_id: POAConfig) -> float:
+        """Read a config whose valueType is VAL_FLOAT (e.g. POA_TEMPERATURE)."""
+        val = POAConfigValue()
+        is_auto = ctypes.c_int(0)
+        self._check("POAGetConfig",
+                     self._lib.POAGetConfig(cam_id, int(config_id),
+                                            ctypes.byref(val), ctypes.byref(is_auto)))
+        return val.floatValue

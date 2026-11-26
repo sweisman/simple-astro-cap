@@ -27,28 +27,30 @@ class ControlId(IntEnum):
     COOLER = 18  # target temperature
     ST4PORT = 19
 
-    # Capability queries (IsQHYCCDControlAvailable)
-    CAM_BIN1X1MODE = 20
-    CAM_BIN2X2MODE = 21
-    CAM_BIN3X3MODE = 22
-    CAM_BIN4X4MODE = 23
-    CAM_MECHANICALSHUTTER = 24
-    CAM_TRIGER_INTERFACE = 25
-    CAM_TECOVERPROTECT_INTERFACE = 26
-    CAM_SINGNALCLAMP_INTERFACE = 27
-    CAM_FINETONE_INTERFACE = 28
-    CAM_SHUTTERMOTORHEATING_INTERFACE = 29
-    CAM_CALIBRATEFPN_INTERFACE = 30
-    CAM_CHIPTEMPERATURESENSOR_INTERFACE = 31
-    CAM_USBREADOUTSLOWEST_INTERFACE = 32
-    CAM_8BITS = 33
-    CAM_16BITS = 34
-    CAM_GPS = 35
-    AMPV = 36
-    DDR = 37
-    HUMIDITY = 38
-    PRESSURE = 39
-    CAM_IS_COLOR = 46
+    # Capability queries (IsQHYCCDControlAvailable). ID 20 is CAM_COLOR, so
+    # the bin modes start at 21. Values are what qhyccdstruct.h compiles to
+    # (tests/test_qhy_backend.py re-derives them when the header is present).
+    CAM_BIN1X1MODE = 21
+    CAM_BIN2X2MODE = 22
+    CAM_BIN3X3MODE = 23
+    CAM_BIN4X4MODE = 24
+    CAM_MECHANICALSHUTTER = 25
+    CAM_TRIGER_INTERFACE = 26
+    CAM_TECOVERPROTECT_INTERFACE = 27
+    CAM_SINGNALCLAMP_INTERFACE = 28
+    CAM_FINETONE_INTERFACE = 29
+    CAM_SHUTTERMOTORHEATING_INTERFACE = 30
+    CAM_CALIBRATEFPN_INTERFACE = 31
+    CAM_CHIPTEMPERATURESENSOR_INTERFACE = 32
+    CAM_USBREADOUTSLOWEST_INTERFACE = 33
+    CAM_8BITS = 34
+    CAM_16BITS = 35
+    CAM_GPS = 36
+    AMPV = 41
+    DDR = 48
+    CAM_IS_COLOR = 59
+    HUMIDITY = 62
+    PRESSURE = 63
 
     # Auto-exposure (SDK-internal 3A system manages exposure + gain together)
     CAM_AUTOEXPOSURE = 88  # 0x58: SetQHYCCDParam → SetAutoExposure

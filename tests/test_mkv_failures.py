@@ -74,6 +74,21 @@ def test_encoder_exit_failure_is_reported(tmp_path):
     assert rec.recovery_path.exists()
 
 
+def test_capture_times_are_kept_when_the_encoder_fails(tmp_path):
+    rec = prepared(tmp_path)
+    rec._capture_mono_ns = [5_000_000, 30_000_000]
+    proc = Mock(returncode=1)
+    proc.poll.return_value = 1
+    rec._proc = proc
+    rec._stderr = io.BytesIO(b"encoder failure")
+    rec.stop()
+    assert rec.recovery_path.exists()
+    # The recovery file only has the nominal frame rate; without the sidecar
+    # the real capture times of its frames would be gone for good.
+    assert rec.timestamps_path.read_text().splitlines() == [
+        "# timestamp format v2", "0.000000", "25.000000"]
+
+
 def test_stalled_encoder_write_is_bounded(tmp_path, monkeypatch):
     import os
     rec = prepared(tmp_path)

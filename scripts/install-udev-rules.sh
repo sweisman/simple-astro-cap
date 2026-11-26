@@ -34,12 +34,14 @@ die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 # udev splits the RUN+="..." command on whitespace and has no way to quote an argument,
 # so a checkout path containing a space would silently become two arguments and firmware
 # would never load. Catch that here rather than shipping rules that quietly never fire.
+# '%' and '$' start udev's own substitutions (%k, $env{...}); in a path they make udev
+# reject the whole RUN value as an "invalid substitution type" and ignore the rule.
 case "$REPO_ROOT" in
-    *[[:space:]]*|*'"'*|*'\'*)
+    *[[:space:]]*|*'"'*|*'\'*|*'%'*|*'$'*)
         die "This checkout is at a path udev cannot express in a RUN+= command:
   $REPO_ROOT
-It contains whitespace, a double quote or a backslash. udev has no argument quoting,
-so the generated firmware-load rules would silently never fire.
+It contains whitespace, a double quote, a backslash, '%' or '\$'. udev has no argument
+quoting, so the generated firmware-load rules would silently never fire.
 Move the checkout to a path without those characters and re-run."
         ;;
 esac
@@ -53,7 +55,9 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run)      DRY_RUN=1 ;;
         --build-fxload) BUILD_FXLOAD=1 ;;
-        -h|--help) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^#\s\?//'; exit 0 ;;
+        -h|--help)  # the leading comment block, and nothing after it
+            awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
+            exit 0 ;;
         *) die "Unknown option: $1 (try --help)" ;;
     esac
     shift
@@ -62,8 +66,12 @@ done
 # ---------------------------------------------------------------------------
 # Locate the QHY SDK unpacked by fetch-deps.sh
 # ---------------------------------------------------------------------------
-SDK_DIR="$(find "$CACHE_DIR" -maxdepth 1 -type d -name 'sdk_linux64_*' 2>/dev/null \
-           | sort -V | tail -1)"
+# Guarded: under pipefail, find on a missing vendor-cache/ (never fetched, or removed by
+# fetch-deps.sh --clean-cache) would abort the script here without a word.
+SDK_DIR=""
+if [[ -d "$CACHE_DIR" ]]; then
+    SDK_DIR="$(find "$CACHE_DIR" -maxdepth 1 -type d -name 'sdk_linux64_*' | sort -V | tail -1)"
+fi
 
 QHY_RULES_TEMPLATE=""
 if [[ -n "$SDK_DIR" && -f "$SDK_DIR/etc/udev/rules.d/85-qhyccd.rules" ]]; then

@@ -120,9 +120,9 @@ class PlayerOneCamera(CameraBase):
         self._bin_mode = 1
 
         if self._pending_roi:
-            self._roi = self._pending_roi
+            self._roi = self._aligned(self._pending_roi)
         else:
-            self._roi = ROI(0, 0, prop.maxWidth, prop.maxHeight)
+            self._roi = self._aligned(ROI(0, 0, prop.maxWidth, prop.maxHeight))
 
         img_fmt = POAImgFormat.RAW16 if self._bit_depth == 16 else POAImgFormat.RAW8
         sdk.set_image_format(poa_id, img_fmt)
@@ -159,7 +159,11 @@ class PlayerOneCamera(CameraBase):
 
     def disconnect(self) -> None:
         if self._live:
-            self.stop_live()
+            try:
+                self.stop_live()
+            except Exception as e:
+                # An unplugged camera cannot be stopped; it must still be closed.
+                log.warning("Stopping the stream before closing failed: %s", e)
         if self._camera_id is not None:
             try:
                 self._get_sdk().close_camera(self._camera_id)
@@ -295,9 +299,9 @@ class PlayerOneCamera(CameraBase):
         if not self._connected or self._camera_id is None:
             return None
         try:
-            val, _ = self._get_sdk().get_config(
+            # POA_TEMPERATURE is VAL_FLOAT, already in degrees C.
+            return self._get_sdk().get_config_float(
                 self._camera_id, POAConfig.TEMPERATURE)
-            return val / 10.0  # POA returns temperature * 10
         except Exception:
             return None
 
@@ -325,12 +329,20 @@ class PlayerOneCamera(CameraBase):
 
     def _apply_roi(self, roi: ROI) -> None:
         """Push ROI to the SDK, then commit state and resize the buffer."""
+        roi = self._aligned(roi)
         sdk = self._get_sdk()
         sdk.set_image_size(self._camera_id, roi.width, roi.height)
         sdk.set_image_start_pos(self._camera_id, roi.x, roi.y)
         self._roi = roi
         bpp = 2 if self._bit_depth == 16 else 1
         self._frame_buf = (ctypes.c_uint8 * (roi.width * roi.height * bpp))()
+
+    @staticmethod
+    def _aligned(roi: ROI) -> ROI:
+        """POASetImageSize silently adjusts sizes that are not width % 4 == 0,
+        height % 2 == 0. Ask for an aligned size up front, so the buffer and
+        the reported geometry match what the camera delivers."""
+        return ROI(roi.x, roi.y, roi.width - roi.width % 4, roi.height - roi.height % 2)
 
     def get_roi(self) -> ROI:
         self._require_connected()
@@ -385,8 +397,9 @@ class PlayerOneCamera(CameraBase):
     def stop_live(self) -> None:
         if not self._live:
             return
-        self._get_sdk().stop_exposure(self._camera_id)
+        # Not streaming afterwards even if the SDK call fails (camera removed).
         self._live = False
+        self._get_sdk().stop_exposure(self._camera_id)
         log.info("Live streaming stopped")
 
     def get_live_frame(self, timeout_ms: int = 200) -> Frame | None:

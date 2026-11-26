@@ -39,6 +39,10 @@ _BAYER_COLOR_ID = {
 # 0001-01-01 00:00:00. Offset from the Unix epoch (1970-01-01).
 _EPOCH_OFFSET = 621355968000000000
 
+# How often the header's frame count and the timestamp sidecar are brought up
+# to date while recording, so a crash or power cut costs this much at most.
+_CHECKPOINT_INTERVAL_S = 2.0
+
 
 def _unix_to_ticks(unix_ns: int) -> int:
     """Convert Unix nanoseconds to .NET ticks (100ns since 0001-01-01)."""
@@ -61,11 +65,20 @@ class SerRecorder(RecorderBase):
     know the final count upfront.  Per-frame timestamps in the trailer
     are each frame's ``capture_utc_ns`` (stamped when the SDK handed the
     frame over), so disk stalls do not skew them.
+
+    If the process dies mid-recording there is no stop(): the count would
+    read 0 and the timestamps, held in memory for the trailer, would be
+    gone. So every couple of seconds the count is patched in place, and
+    the timestamps are also appended to ``<name>.timestamps.partial`` as
+    they arrive. That file is deleted once the trailer is safely written.
     """
 
     def __init__(self) -> None:
         super().__init__()
         self._file = None
+        self._path: Path | None = None
+        self._sidecar = None
+        self._last_checkpoint = 0.0
         self._timestamps: list[int] = []
         self._observer = ""
         self._camera_name = ""
@@ -95,6 +108,18 @@ class SerRecorder(RecorderBase):
         path.parent.mkdir(parents=True, exist_ok=True)
         check_free_space(path.parent)
         self._file = open(path, "wb")
+        self._path = path
+        self._last_checkpoint = time.monotonic()
+        try:
+            self._sidecar = open(self.partial_timestamps_path, "w")
+            self._sidecar.write(
+                f"# Capture times of the frames in {path.name}, in order: SER trailer\n"
+                "# values (100 ns ticks since 0001-01-01 UTC). Left behind only if\n"
+                "# recording did not finish; the complete file carries them itself.\n")
+        except OSError as exc:
+            # Crash insurance only; the recording itself does not depend on it.
+            log.warning("No timestamp sidecar for %s: %s", path.name, exc)
+            self._sidecar = None
 
         color_id = _BAYER_COLOR_ID.get(bayer_pattern, _COLOR_MONO)
         header = self._pack_header(
@@ -108,6 +133,7 @@ class SerRecorder(RecorderBase):
         )
         self._file.write(header)
 
+        self._frame_geometry = (width, height, bit_depth) if width > 0 and height > 0 else None
         self._begin(
             max_frames=int(max_frames) if max_frames is not None else None,
             max_duration=float(max_duration) if max_duration else 0.0,
@@ -122,18 +148,62 @@ class SerRecorder(RecorderBase):
                 return
             self._recording = False
             if self._file is not None:
+                complete = False
                 try:
                     # Patch frame count at offset 38 first: if the trailer
                     # cannot be written (disk full), the frames still read.
-                    end = self._file.tell()
-                    self._file.seek(38)
-                    self._file.write(struct.pack("<I", self._count))
-                    self._file.seek(end)
+                    self._patch_frame_count()
                     self._file.write(struct.pack(f"<{len(self._timestamps)}q", *self._timestamps))
+                    self._file.flush()
+                    complete = True
                 finally:
-                    self._file.close()
-                    self._file = None
+                    try:
+                        self._file.close()
+                    finally:
+                        self._file = None
+                        self._close_sidecar(remove=complete)
         log.info("SER recording stopped: %d frames", self._count)
+
+    @property
+    def partial_timestamps_path(self) -> Path | None:
+        """Where capture times are kept until the trailer is written."""
+        return self._path.with_suffix(".timestamps.partial") if self._path else None
+
+    def _patch_frame_count(self) -> None:
+        """Write the current frame count into the header; stay at end of file."""
+        end = self._file.tell()
+        self._file.seek(38)
+        self._file.write(struct.pack("<I", self._count))
+        self._file.seek(end)
+
+    def _close_sidecar(self, *, remove: bool) -> None:
+        sidecar, self._sidecar = self._sidecar, None
+        try:
+            if sidecar is not None:
+                sidecar.close()
+            if remove and self.partial_timestamps_path is not None:
+                self.partial_timestamps_path.unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("Timestamp sidecar cleanup failed: %s", exc)
+
+    def _frame_counted(self) -> None:
+        """Every so often, bring the on-disk header count and sidecar up to date.
+
+        Deliberately no fsync: it would stall the writer for as long as the
+        disk takes, and what it adds only matters for a power cut.
+        """
+        if (self._file is None
+                or time.monotonic() - self._last_checkpoint < _CHECKPOINT_INTERVAL_S):
+            return
+        self._last_checkpoint = time.monotonic()
+        self._patch_frame_count()
+        self._file.flush()
+        if self._sidecar is not None:
+            try:
+                self._sidecar.flush()
+            except OSError as exc:
+                log.warning("Timestamp sidecar write failed; continuing without it: %s", exc)
+                self._close_sidecar(remove=False)
 
     def _write_frame(self, frame: Frame) -> None:
         if self._file is None:
@@ -147,7 +217,14 @@ class SerRecorder(RecorderBase):
             self._file.seek(pos)
             self._file.truncate()
             raise
-        self._timestamps.append(_unix_to_ticks(frame.capture_utc_ns))
+        ticks = _unix_to_ticks(frame.capture_utc_ns)
+        self._timestamps.append(ticks)
+        if self._sidecar is not None:
+            try:
+                self._sidecar.write(f"{ticks}\n")
+            except OSError as exc:
+                log.warning("Timestamp sidecar write failed; continuing without it: %s", exc)
+                self._close_sidecar(remove=False)
 
     def _pack_header(
         self,

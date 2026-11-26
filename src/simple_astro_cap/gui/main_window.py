@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from simple_astro_cap.camera.abc import CameraBase, Frame, Param, ROI
+from simple_astro_cap.camera.multi import CameraBusyError
 from simple_astro_cap.gui import shortcuts as sc
 from simple_astro_cap.gui.camera_panel import CameraPanel
 from simple_astro_cap.gui.display_bridge import DisplayBridge
@@ -50,7 +51,12 @@ from simple_astro_cap.recording.ser_recorder import SerRecorder
 
 log = logging.getLogger(__name__)
 
+# Longest the writer may go without finishing a frame while a stopped
+# recording is flushed; a backlog that keeps moving is waited for.
 _RECORD_DRAIN_TIMEOUT_S = 10.0
+# A running camera silent for this long (or three exposures, if longer) is
+# called out in the status bar.
+_STALL_WARN_S = 5.0
 
 
 class MainWindow(QMainWindow):
@@ -61,10 +67,16 @@ class MainWindow(QMainWindow):
         self._display_bridge = DisplayBridge()
         self._recorder: RecorderBase | None = None
         self._finish_thread: threading.Thread | None = None
+        self._connecting = False
         self._finish_losses: dict[str, int | None] = {}
         self._finish_started = 0.0
         self._disconnect_pending = False
         self._close_pending = False
+        # Closed with a thread still stuck in the SDK or in a write: the
+        # process must exit without waiting for it (see app.run).
+        self.force_quit = False
+        self._stalled = False  # camera running but silent; status bar says so
+        self._status_before_stall = ""
         self._rec_meta: dict | None = None  # metadata captured at recording start
         self._latest_seq = 0  # sequence of the newest frame seen, for fps
         self._fps_prev_seq = 0
@@ -368,6 +380,17 @@ class MainWindow(QMainWindow):
         self._status_cam.setText("Disconnected")
 
     def _on_connect(self) -> None:
+        # Connecting pumps the event loop (to paint "Connecting..."), which can
+        # deliver a second, queued click on Connect in the middle of this one.
+        if self._connecting:
+            return
+        self._connecting = True
+        try:
+            self._connect_selected()
+        finally:
+            self._connecting = False
+
+    def _connect_selected(self) -> None:
         cam_id = self._camera_panel.selected_camera_id
         if not cam_id:
             return
@@ -393,6 +416,19 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Connection Failed", str(e))
             return
 
+        try:
+            self._finish_connect(bit_depth)
+        except Exception as e:
+            # The camera opened and then failed (a query errored, the stream
+            # would not start). Back out fully: a half-connected window with
+            # a dead live view and no message is worse than a clean failure.
+            log.error("Camera failed during connect: %s", e)
+            self._on_disconnect()
+            self._status_cam.setText("Connection failed")
+            QMessageBox.critical(self, "Connection Failed", str(e))
+
+    def _finish_connect(self, bit_depth: int) -> None:
+        """Set the UI up for the camera that just connected and start live view."""
         info = self._camera.get_info()
         roi = self._camera.get_roi()
         self._camera_panel.set_connected(True)
@@ -478,7 +514,11 @@ class MainWindow(QMainWindow):
             self._harness = None
         self._display_bridge.cancel_snapshot()
         self._display_bridge.take()  # never show a frame from a previous session
-        self._camera.disconnect()
+        try:
+            self._camera.disconnect()
+        except Exception as e:
+            # Usually the device is already gone; the window must still reset.
+            log.error("Camera disconnect failed: %s", e)
         self._camera_panel.set_connected(False)
         self._recording_panel.setEnabled(False)
         self._lens_group.setEnabled(False)
@@ -626,15 +666,20 @@ class MainWindow(QMainWindow):
         if self._harness is not None and self._harness.error is not None:
             self._on_harness_error()
             return
-        # Update sensor temperature
+        self._check_for_stall()
+        # Update sensor temperature. A failed read must not abort this tick:
+        # the recording time limit and auto-stop checks below depend on it.
+        temp = None
+        busy = False
         if self._camera.is_connected():
-            temp = self._camera.get_sensor_temperature()
-            if temp is not None:
-                self._status_temp.setText(f"{temp:.1f}°C")
-            else:
-                self._status_temp.setText("")
-        else:
-            self._status_temp.setText("")
+            try:
+                temp = self._camera.get_sensor_temperature()
+            except CameraBusyError:
+                busy = True  # mid-transfer: keep showing the last reading
+            except Exception:
+                log.debug("Sensor temperature read failed", exc_info=True)
+        if not busy:
+            self._status_temp.setText(f"{temp:.1f}°C" if temp is not None else "")
         if self._recorder is not None:
             if self._recorder.is_recording() and self._recorder.duration_expired():
                 self._finish_recording(reason="time_limit")
@@ -648,6 +693,31 @@ class MainWindow(QMainWindow):
             else:
                 # Recorder auto-stopped (frame/time limit, low disk, or error)
                 self._finish_recording()
+
+    def _check_for_stall(self) -> None:
+        """Say so when a running camera stops delivering frames.
+
+        Most SDKs report nothing when a camera is unplugged or wedges
+        mid-stream: the polls just come back empty, and the window shows a
+        frozen image with a recording that quietly stopped growing. This
+        only warns. The camera may come back, and a recording in progress
+        is good up to the gap, so ending it is left to the user.
+        """
+        gap = self._harness.seconds_since_frame() if self._harness is not None else None
+        exposure_s = self._camera_panel.get_exposure_us() / 1e6
+        stalled = gap is not None and gap > max(_STALL_WARN_S, 3 * exposure_s + 2)
+        if stalled:
+            if not self._stalled:
+                self._status_before_stall = self._status_cam.text()
+                log.warning("No frames from the camera for %.0f s", gap)
+                self._log_rec_event(f"no frames for {gap:.0f} s (camera stalled or unplugged?)")
+            self._status_cam.setText(f"NO FRAMES for {gap:.0f} s — camera stalled or unplugged?")
+        elif self._stalled:
+            log.info("Frames are arriving again")
+            self._log_rec_event("frames resumed")
+            if self._status_cam.text().startswith("NO FRAMES"):
+                self._status_cam.setText(self._status_before_stall)
+        self._stalled = stalled
 
     # --- Camera settings ---
 
@@ -667,7 +737,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Binning Error",
                                 f"Failed to set {bin_factor}x{bin_factor} binning:\n{e}")
             if was_running:
-                self._harness.start()
+                self._restart_live()
             return
         # Update status bar and zoom levels for new resolution
         roi = self._camera.get_roi()
@@ -677,21 +747,42 @@ class MainWindow(QMainWindow):
         self._update_zoom_levels(w, h)
         # Restart harness
         if was_running:
+            self._restart_live()
+
+    def _restart_live(self) -> None:
+        """Restart streaming after a stop/reconfigure cycle; report a failure."""
+        try:
             self._harness.start()
+        except Exception as e:
+            log.error("Failed to restart live view: %s", e)
+            self._status_rec.setText(f"CAPTURE FAILED: {e}")
+            QMessageBox.critical(self, "Capture Failed",
+                                 f"Live view could not be restarted:\n{e}\n\n"
+                                 "Disconnect and reconnect the camera.")
+
+    def _apply_param(self, label: str, setter, *args) -> bool:
+        """Push one manual setting to the camera; report a refusal, don't raise."""
+        try:
+            setter(*args)
+        except Exception as e:
+            log.error("%s rejected by camera: %s", label, e)
+            self._status_rec.setText(f"{label} error: {e}")
+            return False
+        return True
 
     def _on_exposure_changed(self, us: float) -> None:
-        if self._camera.is_connected():
-            self._camera.set_exposure(us)
+        if (self._camera.is_connected()
+                and self._apply_param("Exposure", self._camera.set_exposure, us)):
             self._log_rec_event(f"exposure_us={us:.0f}")
 
     def _on_gain_changed(self, value: float) -> None:
-        if self._camera.is_connected():
-            self._camera.set_gain(value)
+        if (self._camera.is_connected()
+                and self._apply_param("Gain", self._camera.set_gain, value)):
             self._log_rec_event(f"gain={value:.0f}")
 
     def _on_offset_changed(self, value: float) -> None:
-        if self._camera.is_connected():
-            self._camera.set_param(Param.OFFSET, value)
+        if (self._camera.is_connected()
+                and self._apply_param("Offset", self._camera.set_param, Param.OFFSET, value)):
             self._log_rec_event(f"offset={value:.0f}")
 
     def _log_rec_event(self, change: str) -> None:
@@ -809,7 +900,7 @@ class MainWindow(QMainWindow):
             self._camera_panel.hdr_check.setChecked(enabled)
             self._camera_panel.hdr_check.blockSignals(False)
         if was_running:
-            self._harness.start()
+            self._restart_live()
         self._status_hdr.setText("HDR" if enabled else "")
 
     def _on_orientation_changed(self, portrait: bool) -> None:
@@ -842,6 +933,8 @@ class MainWindow(QMainWindow):
         """Arm a snapshot of the next frame acquired after this request."""
         if not self._camera.is_connected() or not self._harness or not self._harness.is_running():
             return
+        if self._recorder is not None:
+            return  # the Snap button is disabled while recording; so is its key
         self._snap_pending = True
         self._display_bridge.request_snapshot()
         self._status_rec.setText("Snap: waiting for next frame...")
@@ -849,7 +942,8 @@ class MainWindow(QMainWindow):
     def _next_snap_stem(self, frame: Frame) -> str:
         """Allocate the next snapshot sequence number; stem uses capture time."""
         seq = self._settings.snap_sequence
-        timestamp = datetime.fromtimestamp(frame.capture_utc_ns / 1e9).strftime("%Y-%m-%d-%H:%M:%S")
+        # No colons: exFAT and NTFS capture drives cannot store them.
+        timestamp = datetime.fromtimestamp(frame.capture_utc_ns / 1e9).strftime("%Y-%m-%d-%H%M%S")
         self._settings.snap_sequence = seq + 1
         save_settings(self._settings)
         return f"{timestamp}-{seq:06d}"
@@ -859,11 +953,11 @@ class MainWindow(QMainWindow):
         if not self._snap_pending or not self._camera.is_connected():
             return
         self._snap_pending = False
-        extra = {"Gain": f"{self._camera.get_gain():.0f}",
-                 "ExposureUs": f"{self._camera.get_exposure():.0f}"}
-        if self._camera_panel.hdr_check.isChecked():
-            extra["Hdr"] = "hardware"
         try:
+            extra = {"Gain": f"{self._camera.get_gain():.0f}",
+                     "ExposureUs": f"{self._camera.get_exposure():.0f}"}
+            if self._camera_panel.hdr_check.isChecked():
+                extra["Hdr"] = "hardware"
             filename = self._write_snapshot(frame, self._next_snap_stem(frame), extra)
         except Exception as e:
             log.error("Snapshot failed: %s", e)
@@ -878,10 +972,12 @@ class MainWindow(QMainWindow):
         snap_dir.mkdir(parents=True, exist_ok=True)
         snap_fmt = self._recording_panel.snap_format
 
+        # No mode= argument: Pillow infers L from uint8 and I;16 from uint16,
+        # and Pillow 13 rejects an explicit mode="I;16" outright.
         if frame.bit_depth <= 8:
-            img = Image.fromarray(frame.data, mode="L")
+            img = Image.fromarray(frame.data)
         else:
-            img = Image.fromarray(frame.data.astype(np.uint16), mode="I;16")
+            img = Image.fromarray(frame.data.astype(np.uint16))
 
         capture_utc = utc_iso(frame.capture_utc_ns)
         if snap_fmt == "TIFF":
@@ -934,7 +1030,8 @@ class MainWindow(QMainWindow):
 
         now = datetime.now()
         date_str = now.strftime("%Y-%m-%d")
-        timestamp = now.strftime("%Y-%m-%d-%H:%M:%S")
+        # No colons: exFAT and NTFS capture drives cannot store them.
+        timestamp = now.strftime("%Y-%m-%d-%H%M%S")
         seq = self._settings.session_sequence
         stem = f"{timestamp}-{seq:06d}"
 
@@ -1041,7 +1138,8 @@ class MainWindow(QMainWindow):
                         self._finish_losses["queue_overflows"] += undelivered
                         recorder.cancel_pending_io()
                         recorder.report_error(TimeoutError(
-                            f"Recording flush timed out with {undelivered} frames pending"))
+                            f"Recording flush timed out: nothing written for "
+                            f"{_RECORD_DRAIN_TIMEOUT_S:.0f} s with {undelivered} frames pending"))
                 # Always take the recorder's lock, including when auto-stop
                 # set is_recording=False but is still finalizing the file.
                 recorder.stop()
@@ -1056,7 +1154,10 @@ class MainWindow(QMainWindow):
         if self._finish_thread is None:
             return
         if self._finish_thread.is_alive():
-            if time.monotonic() - self._finish_started >= 10:
+            pending = self._harness.pending_frames() if self._harness else 0
+            if pending:
+                self._status_rec.setText(f"Stopping recording: {pending} frames still to write…")
+            elif time.monotonic() - self._finish_started >= 10:
                 self._status_rec.setText("Still stopping recording; waiting for disk/encoder…")
             return
         self._finish_timer.stop()
@@ -1113,7 +1214,13 @@ class MainWindow(QMainWindow):
     def _loss_counters(self) -> dict[str, int | None]:
         """Frame losses since recording started, by where they happened."""
         base = self._rec_baseline
-        sdk = self._camera.sdk_dropped_frames() if self._camera.is_connected() else None
+        try:
+            sdk = self._camera.sdk_dropped_frames() if self._camera.is_connected() else None
+        except Exception:
+            # Stopping a recording starts here; a camera that has just failed
+            # must not be able to make the recording unstoppable.
+            log.debug("SDK drop counter read failed", exc_info=True)
+            sdk = None
         overflows = self._harness.queue_overflows if self._harness else base.get("queue_overflows", 0)
         return dict(
             sdk_dropped=None if sdk is None else max(0, sdk - base.get("sdk_dropped", 0)),
@@ -1131,6 +1238,9 @@ class MainWindow(QMainWindow):
         err = self._harness.error
         log.error("Capture pipeline failed: %s", err)
         if self._recorder is not None:
+            if err is not None:
+                # Cut short by the failure: must not end up as "Saved N frames".
+                self._recorder.report_error(err)
             self._finish_recording()
         self._status_rec.setText(f"CAPTURE FAILED: {err}")
         self._harness.error = None  # report once
@@ -1157,6 +1267,14 @@ class MainWindow(QMainWindow):
             f"start_time: {meta['start_time'].strftime('%Y-%m-%d %H:%M:%S')}",
             f"end_time: {end_time.strftime('%Y-%m-%d %H:%M:%S')}",
         ]
+        recorder = self._recorder
+        if recorder is not None:
+            lines.append(f"stop_reason: {recorder.stop_reason or 'manual'}")
+            if recorder.first_frame_utc_ns:
+                # start_time/end_time are when Record and Stop were handled;
+                # these are the capture times of the frames actually in the file.
+                lines += [f"first_frame_utc: {utc_iso(recorder.first_frame_utc_ns)}",
+                          f"last_frame_utc: {utc_iso(recorder.last_frame_utc_ns)}"]
         if is_png:
             end_seq = seq + frames
             lines.append(f"sequence_range: {seq:06d}-{end_seq - 1:06d}")
@@ -1235,6 +1353,8 @@ class MainWindow(QMainWindow):
             if self._camera_panel.exposure_unit_combo.itemData(i) == unit:
                 self._camera_panel.exposure_unit_combo.setCurrentIndex(i)
                 break
+        # Decimals/range first, or 2.5 ms is rounded to 3 ms on the way in.
+        self._camera_panel.format_exposure_spin(unit)
         self._camera_panel.exposure_spin.setValue(unit.from_us(us))
         self._camera_panel.exposure_spin.blockSignals(False)
         self._camera_panel.exposure_unit_combo.blockSignals(False)
@@ -1293,17 +1413,48 @@ class MainWindow(QMainWindow):
 
     # --- Cleanup ---
 
+    def _confirm_force_quit(self, problem: str) -> bool:
+        """Ask before closing with a thread that cannot be stopped cleanly."""
+        answer = QMessageBox.question(
+            self, "Quit Anyway?", f"{problem}\n\nQuit anyway?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
     def closeEvent(self, event: object) -> None:
         if self._recorder is not None:
+            # First request: finish the file, then close. A second one while
+            # that is still going means the user has stopped waiting; a disk
+            # or encoder that never answers must not keep the window open.
+            if (self._close_pending and self._finish_thread is not None
+                    and self._confirm_force_quit(
+                        "The recording is still being written and has not finished. "
+                        "Quitting now leaves the file incomplete.")):
+                self._recorder.cancel_pending_io()
+                self.force_quit = True
+                save_settings(self._gather_settings())
+                super().closeEvent(event)
+                return
             self._close_pending = True
             self._finish_recording()
             event.ignore()
             return
         save_settings(self._gather_settings())
         if self._harness and not self._harness.stop():
-            self._status_rec.setText("Capture is still stopping; close deferred")
-            event.ignore()
+            # The capture thread is inside an SDK call that is not returning
+            # (typically a camera unplugged mid-transfer). It cannot be
+            # stopped, and the camera cannot be closed underneath it.
+            if not self._confirm_force_quit(
+                    "The camera is not responding, so capture could not be stopped."):
+                self._status_rec.setText("Capture is still stopping; close deferred")
+                event.ignore()
+                return
+            self.force_quit = True
+            super().closeEvent(event)
             return
         if self._camera.is_connected():
-            self._camera.disconnect()
+            try:
+                self._camera.disconnect()
+            except Exception as e:
+                log.error("Camera disconnect failed on close: %s", e)
         super().closeEvent(event)

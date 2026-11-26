@@ -227,7 +227,8 @@ class ToupcamSdk:
         if ret < 0:
             raise ToupcamError(func, ret)
 
-    def enum_v2(self, max_devices: int = 16) -> list[ToupcamDeviceV2]:
+    def enum_v2(self, max_devices: int = 128) -> list[ToupcamDeviceV2]:
+        # Toupcam_EnumV2 fills an array of TOUPCAM_MAX (128) entries.
         arr = (ToupcamDeviceV2 * max_devices)()
         count = self._lib.Toupcam_EnumV2(arr)
         return [arr[i] for i in range(count)]
@@ -251,7 +252,9 @@ class ToupcamSdk:
 
     def pull_image_v3(self, handle, buf, bits: int) -> ToupcamFrameInfoV3 | None:
         info = ToupcamFrameInfoV3()
-        ret = self._lib.Toupcam_PullImageV3(handle, buf, 0, bits, 0, ctypes.byref(info))
+        # rowPitch -1: no row padding. The default (0) pads GREY8/GREY16 rows to
+        # 4 bytes, which overruns a width*height buffer on odd widths.
+        ret = self._lib.Toupcam_PullImageV3(handle, buf, 0, bits, -1, ctypes.byref(info))
         if ret < 0:
             return None
         return info
@@ -336,7 +339,8 @@ class ToupcamSdk:
 
     def get_mono_mode(self, handle) -> bool:
         """Return True if camera is monochrome."""
-        return bool(self._lib.Toupcam_get_MonoMode(handle))
+        # HRESULT: S_OK (0) is mono, S_FALSE (1) is colour.
+        return self._lib.Toupcam_get_MonoMode(handle) == 0
 
     def get_resolution_number(self, handle) -> int:
         return self._lib.Toupcam_get_ResolutionNumber(handle)

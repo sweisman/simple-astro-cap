@@ -15,10 +15,11 @@ import numpy as np
 
 from simple_astro_cap.camera.abc import Frame
 
-from .abc import RecorderBase, check_free_space
+from .abc import RecorderBase, check_free_space, utc_iso
 
 log = logging.getLogger(__name__)
 
+_TIMESTAMPS_HEADER = "# timestamp format v2"
 _IO_TIMEOUT_S = 10.0
 _REMUX_TIMEOUT_S = 600.0
 
@@ -41,10 +42,14 @@ class MkvRecorder(RecorderBase):
 
     A rawvideo pipe cannot carry per-frame timestamps, so ffmpeg encodes
     to a temporary ``.part.mkv`` at a nominal rate while each frame's
-    capture time is collected. On stop the capture times are written as a
-    Matroska v2 timestamps file (``<name>.timestamps.txt``, kept as
-    provenance) and ``mkvmerge`` remuxes the video with them, so the
-    file's timeline is the real capture cadence rather than an assumed fps.
+    capture time is appended to a Matroska v2 timestamps file
+    (``<name>.timestamps.txt``, kept as provenance). On stop ``mkvmerge``
+    remuxes the video with them, so the file's timeline is the real
+    capture cadence rather than an assumed fps.
+
+    The times go to disk frame by frame, not at stop: if the process dies,
+    the ``.part.mkv`` it leaves has only the nominal rate, and the real
+    capture times of its frames exist nowhere else.
     """
 
     def __init__(self) -> None:
@@ -53,6 +58,8 @@ class MkvRecorder(RecorderBase):
         self._path: Path | None = None
         self._part_path: Path | None = None
         self._capture_mono_ns: list[int] = []
+        self._first_utc_ns = 0
+        self._ts_file = None
         self._stderr = None
 
     def start(self, path: Path, **kwargs: object) -> None:
@@ -80,6 +87,7 @@ class MkvRecorder(RecorderBase):
         self._path = path
         self._part_path = path.with_suffix(".part.mkv")
         self._capture_mono_ns = []
+        self._first_utc_ns = 0
 
         pix_fmt = "gray16le" if bit_depth > 8 else "gray"
 
@@ -117,6 +125,9 @@ class MkvRecorder(RecorderBase):
         # nonblocking stdin lets us cancel a stalled write without its lock.
         self._stderr = tempfile.TemporaryFile()
         try:
+            # Line-buffered: each capture time reaches the OS with its frame.
+            self._ts_file = open(self.timestamps_path, "w", buffering=1)
+            self._ts_file.write(_TIMESTAMPS_HEADER + "\n")
             self._proc = subprocess.Popen(
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                 stderr=self._stderr, bufsize=0,
@@ -129,8 +140,13 @@ class MkvRecorder(RecorderBase):
                 self._proc = None
             self._stderr.close()
             self._stderr = None
+            if self._ts_file is not None:
+                self._ts_file.close()
+                self._ts_file = None
+                self.timestamps_path.unlink(missing_ok=True)
             raise
 
+        self._frame_geometry = (width, height, bit_depth) if width > 0 and height > 0 else None
         self._begin(
             max_frames=int(max_frames) if max_frames is not None else None,
             max_duration=float(max_duration) if max_duration else 0.0,
@@ -145,8 +161,13 @@ class MkvRecorder(RecorderBase):
                 return
             self._recording = False
             try:
-                self._close_proc()
-                self._apply_timestamps()
+                try:
+                    # Capture times first: nothing later can recreate them, and
+                    # a recovery .part.mkv carries only the nominal frame rate.
+                    self._write_timestamps()
+                finally:
+                    self._close_proc()
+                self._remux()
             except Exception as exc:
                 previous = f"{self.error}; " if self.error is not None else ""
                 recovery = self.recovery_path
@@ -163,21 +184,65 @@ class MkvRecorder(RecorderBase):
     def recovery_path(self) -> Path | None:
         return self._part_path if self._part_path and self._part_path.exists() else None
 
-    def _apply_timestamps(self) -> None:
-        """Write the v2 timestamps file and remux the part file with it."""
+    def _origin_line(self) -> str:
+        return (f"# origin: first frame captured {utc_iso(self._first_utc_ns)} (host clock); "
+                "one line per frame, milliseconds after it")
+
+    def _append_timestamp(self, frame: Frame) -> None:
+        """Put this frame's capture time on disk now, not at stop()."""
+        if self._ts_file is None:
+            return
+        try:
+            if len(self._capture_mono_ns) == 1:
+                self._ts_file.write(self._origin_line() + "\n")
+            offset_ns = frame.capture_mono_ns - self._capture_mono_ns[0]
+            self._ts_file.write(f"{offset_ns / 1e6:.6f}\n")
+        except OSError as exc:
+            # The times are still in memory; stop() writes the file afresh.
+            log.warning("MKV timestamps file write failed; will retry at stop: %s", exc)
+            ts_file, self._ts_file = self._ts_file, None
+            try:
+                ts_file.close()
+            except OSError:
+                pass
+
+    def _write_timestamps(self) -> None:
+        """Leave a complete Matroska v2 timestamps file on disk."""
+        ts_path = self.timestamps_path
+        ts_file, self._ts_file = self._ts_file, None
+        if ts_file is not None:
+            try:
+                ts_file.close()
+                if self._capture_mono_ns:
+                    return  # complete: written frame by frame
+            except OSError as exc:
+                log.warning("MKV timestamps file did not close cleanly; rewriting: %s", exc)
+        if ts_path is None:
+            return
+        if not self._capture_mono_ns:
+            ts_path.unlink(missing_ok=True)  # nothing recorded, nothing to time
+            return
+        t0 = self._capture_mono_ns[0]
+        lines = [_TIMESTAMPS_HEADER]
+        if self._first_utc_ns:
+            lines.append(self._origin_line())
+        lines += [f"{(t - t0) / 1e6:.6f}" for t in self._capture_mono_ns]
+        ts_path.write_text("\n".join(lines) + "\n")
+
+    def _remux(self) -> None:
+        """Remux the part file with the timestamps file written before it."""
         part, final, ts_path = self._part_path, self._path, self.timestamps_path
         if part is None or final is None or ts_path is None or not part.exists():
             raise RuntimeError("Encoder did not create its output file")
         if not self._capture_mono_ns:
             part.unlink(missing_ok=True)
             return
-        t0 = self._capture_mono_ns[0]
-        lines = ["# timestamp format v2"]
-        lines += [f"{(t - t0) / 1e6:.6f}" for t in self._capture_mono_ns]
         try:
-            ts_path.write_text("\n".join(lines) + "\n")
             proc = subprocess.Popen(
-                ["mkvmerge", "--quiet", "-o", str(final),
+                # Matroska stores times in units of the timestamp scale, by
+                # default 1 ms: a fifth of a frame period at 200 fps. 1000 ns
+                # keeps the capture times to the microsecond.
+                ["mkvmerge", "--quiet", "--timestamp-scale", "1000", "-o", str(final),
                  "--timestamps", f"0:{ts_path}", str(part)],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )
@@ -255,4 +320,7 @@ class MkvRecorder(RecorderBase):
             if written == 0:
                 raise BrokenPipeError("ffmpeg accepted no frame data")
             data = data[written:]
+        if not self._capture_mono_ns:
+            self._first_utc_ns = frame.capture_utc_ns
         self._capture_mono_ns.append(frame.capture_mono_ns)
+        self._append_timestamp(frame)

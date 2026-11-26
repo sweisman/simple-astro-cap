@@ -175,6 +175,19 @@ class QhyCamera(CameraBase):
         else:
             self._handle = sdk.open(camera_id)
 
+        try:
+            self._configure_opened(sdk, camera_id)
+        except Exception:
+            # Keep the open handle for the next attempt. disconnect() does
+            # nothing while not connected, so dropping it here would leak it
+            # and a retry would open the camera a second time; closing it is
+            # the close-then-reopen sequence that corrupts the SDK's USB state.
+            self._pre_open_handle, self._handle = self._handle, None
+            self._pre_open_camera_id = camera_id
+            self._frame_buf = None
+            raise
+
+    def _configure_opened(self, sdk: QhySdk, camera_id: str) -> None:
         # Must set stream mode BEFORE InitQHYCCD
         # NOTE: Do NOT call set_read_mode — AstroDMx doesn't and it works.
         sdk.set_stream_mode(self._handle, StreamMode.LIVE)
@@ -200,7 +213,10 @@ class QhyCamera(CameraBase):
         )
 
         # Allocate frame buffer
-        mem_len = sdk.get_mem_length(self._handle)
+        # The SDK writes frames into this without being told its size, and the
+        # length is queried before the bit depth is set: never go below a
+        # full-sensor 16-bit frame.
+        mem_len = max(sdk.get_mem_length(self._handle), iw * ih * 2, ew * eh * 2)
         self._frame_buf = (ctypes.c_uint8 * mem_len)()
 
         # Apply pre-connect settings in the required order:
@@ -298,8 +314,11 @@ class QhyCamera(CameraBase):
                 modes.append(factor)
             except QhyError:
                 log.debug("Bin %dx%d reported available but SetBinMode failed", factor, factor)
-        # Restore current bin mode
+        # Restore current bin mode, and the resolution that goes with it
         sdk.set_bin_mode(self._handle, self._bin_mode, self._bin_mode)
+        if self._roi is not None:
+            sdk.set_resolution(self._handle, self._roi.x, self._roi.y,
+                               self._roi.width, self._roi.height)
         return sorted(modes)
 
     def get_supported_bit_depths(self) -> list[int]:
@@ -357,7 +376,10 @@ class QhyCamera(CameraBase):
         if not self._connected:
             return False
         sdk = self._get_sdk()
-        status = sdk.get_param(self._handle, ControlId.CAM_AUTOEXPOSURE)
+        try:
+            status = sdk.get_param(self._handle, ControlId.CAM_AUTOEXPOSURE)
+        except QhyError:
+            return False
         return status != 0.0
 
     def get_auto_gain(self) -> bool:
@@ -510,6 +532,8 @@ class QhyCamera(CameraBase):
         sdk = self._get_sdk()
         result = sdk.get_live_frame(self._handle, self._frame_buf)
         if result is None:
+            # GetQHYCCDLiveFrame returns at once when nothing is ready; the
+            # harness pauses between empty polls (outside the camera lock).
             return None
         w, h, bpp, channels = result
         return self._make_frame(w, h, bpp)
