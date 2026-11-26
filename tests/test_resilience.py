@@ -145,6 +145,32 @@ def test_a_second_stop_does_not_wait_out_a_hung_capture_thread_again(monkeypatch
     _until(lambda: harness.stop())
 
 
+def test_bit_depth_and_region_chosen_after_a_disconnect_apply_to_the_next_connect():
+    """Seen on a QHY5III585M: Disconnect, choose Full and 8-bit, Connect gave the
+    previous session's 1920x1080 16-bit while the status bar showed the new choice.
+    Nothing was active after the disconnect, so the choices went nowhere."""
+    from simple_astro_cap.camera.abc import ROI
+
+    cam = MultiCamera()
+    backend = Mock()
+    cam._camera_map["cam-1"] = backend
+    cam.pre_open("cam-1")
+    cam.set_connect_bit_depth(16)
+    cam.set_connect_roi(ROI(0, 0, 1920, 1080))
+    cam.connect("cam-1")
+    cam.disconnect()
+    backend.reset_mock()
+
+    cam.set_connect_bit_depth(8)
+    cam.set_connect_roi(ROI(0, 0, 3856, 2180))
+    cam.connect("cam-1")
+    backend.set_connect_bit_depth.assert_called_once_with(8)
+    backend.set_connect_roi.assert_called_once_with(ROI(0, 0, 3856, 2180))
+    order = [call[0] for call in backend.method_calls]
+    assert order.index("set_connect_bit_depth") < order.index("connect")
+    assert order.index("set_connect_roi") < order.index("connect")
+
+
 def test_a_hung_sdk_call_makes_gui_calls_fail_instead_of_freezing(monkeypatch):
     monkeypatch.setattr(MultiCamera, "_try_add_backend", lambda self, name, factory: None)
     monkeypatch.setattr(multi_module, "_CALL_TIMEOUT_S", 0.1)

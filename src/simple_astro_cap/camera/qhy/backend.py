@@ -70,6 +70,7 @@ class QhyCamera(CameraBase):
         self._bit_depth = 8
         self._bin_mode = 1
         self._roi: ROI | None = None
+        self._unbinned_roi: ROI | None = None  # the same region in 1x1 pixels
         self._effective_area: tuple[int, int, int, int] | None = None
         # Pre-connect settings (must be set before connect)
         self._pending_bit_depth: int = 8
@@ -144,10 +145,12 @@ class QhyCamera(CameraBase):
             sensor_height=ih,
             pixel_width_um=pw,
             pixel_height_um=ph,
-            max_bit_depth=bpp,
+            # Not bpp: that is the transfer depth last set, 8 after an 8-bit session.
+            max_bit_depth=16 if sdk.is_control_available(
+                self._pre_open_handle, ControlId.CAM_16BITS) else 8,
             is_color=is_color,
             bayer_pattern="RGGB" if is_color else "",
-            has_hdr=sdk.is_control_available(self._pre_open_handle, ControlId.CONTROL_HDR),
+            has_hdr=self._hdr_ready(sdk, self._pre_open_handle),
         )
 
     def get_pre_open_info(self) -> CameraInfo | None:
@@ -209,7 +212,7 @@ class QhyCamera(CameraBase):
             max_bit_depth=16 if sdk.is_control_available(self._handle, ControlId.CAM_16BITS) else 8,
             is_color=is_color,
             bayer_pattern="RGGB" if is_color else "",
-            has_hdr=sdk.is_control_available(self._handle, ControlId.CONTROL_HDR),
+            has_hdr=self._hdr_ready(sdk, self._handle, explain=True),
         )
 
         # Allocate frame buffer
@@ -234,14 +237,17 @@ class QhyCamera(CameraBase):
             self._roi = self._pending_roi
         else:
             self._roi = ROI(ex, ey, ew, eh)
+        self._unbinned_roi = self._roi
         sdk.set_resolution(self._handle, self._roi.x, self._roi.y,
                            self._roi.width, self._roi.height)
         log.info("Set resolution: %d,%d %dx%d", self._roi.x, self._roi.y,
                  self._roi.width, self._roi.height)
 
         # 4. Set default params so camera can produce frames
+        # USB traffic adds blanking to every frame. Measured on a QHY5III585M
+        # at full frame, 8-bit: 0 -> 41 fps, 10 -> 15, 30 -> 6, 60 -> 3.5.
         for ctrl, val, name in [
-            (ControlId.USBTRAFFIC, 30.0, "usbtraffic"),
+            (ControlId.USBTRAFFIC, 0.0, "usbtraffic"),
             (ControlId.EXPOSURE, 20000.0, "exposure"),
             (ControlId.GAIN, 30.0, "gain"),
         ]:
@@ -388,6 +394,36 @@ class QhyCamera(CameraBase):
     # --- Native HDR ---
     # Only IMX585-based bodies (QHY5III585, MiniCam8) report CONTROL_HDR.
 
+    @staticmethod
+    def _hdr_ready(sdk: QhySdk, handle, explain: bool = False) -> bool:
+        """True when writing CONTROL_HDR would actually change the output.
+
+        IsQHYCCDControlAvailable(CONTROL_HDR) is true on every IMX585 body, and
+        SetQHYCCDParam accepts the control and reports success, but the SDK
+        only acts on it in the camera's "Linearity HDR" read mode (in "Full
+        Resolution" QHY5III585::SetHDRStatus returns at once). That read mode
+        exists only with FPGA firmware 24.12.5 or later, and a read mode has
+        to be selected before InitQHYCCD. Nothing selects it yet, so until
+        that is added this is False on every camera.
+        """
+        if not sdk.is_control_available(handle, ControlId.CONTROL_HDR):
+            return False
+        try:
+            names = sdk.get_read_mode_names(handle)
+            current = sdk.get_read_mode(handle)
+        except QhyError as e:
+            log.debug("Could not query read modes: %s", e)
+            return False
+        ready = current < len(names) and "HDR" in names[current].upper()
+        if explain and not ready:
+            if any("HDR" in name.upper() for name in names):
+                log.info("Native HDR off: camera is in read mode %r of %s",
+                         names[current] if current < len(names) else current, names)
+            else:
+                log.info("Native HDR unavailable: this camera's firmware offers no "
+                         "HDR read mode (read modes: %s)", names)
+        return ready
+
     def supports_hdr(self) -> bool:
         self._require_connected()
         return self._info.has_hdr  # type: ignore[union-attr]
@@ -439,19 +475,21 @@ class QhyCamera(CameraBase):
     def set_bin_mode(self, bin_factor: int) -> None:
         """Set binning mode. Caller must stop live streaming first.
 
-        Recalculates ROI from the full sensor size divided by bin factor.
+        Keeps the region selected at connect: SetQHYCCDResolution takes
+        binned pixels, so the 1x1 region is divided by the bin factor.
         """
         self._require_connected()
         sdk = self._get_sdk()
         sdk.set_bin_mode(self._handle, bin_factor, bin_factor)
         self._bin_mode = bin_factor
-        # Recalculate resolution: full sensor / bin factor
-        if self._info:
-            w = self._info.sensor_width // bin_factor
-            h = self._info.sensor_height // bin_factor
-            self._roi = ROI(0, 0, w, h)
-            sdk.set_resolution(self._handle, 0, 0, w, h)
-            log.info("Bin %dx%d: resolution %dx%d", bin_factor, bin_factor, w, h)
+        base = self._unbinned_roi
+        if base is not None:
+            roi = ROI(base.x // bin_factor, base.y // bin_factor,
+                      base.width // bin_factor, base.height // bin_factor)
+            sdk.set_resolution(self._handle, roi.x, roi.y, roi.width, roi.height)
+            self._roi = roi
+            log.info("Bin %dx%d: resolution %d,%d %dx%d", bin_factor, bin_factor,
+                     roi.x, roi.y, roi.width, roi.height)
 
     def get_bin_mode(self) -> int:
         return self._bin_mode
@@ -461,6 +499,8 @@ class QhyCamera(CameraBase):
         sdk = self._get_sdk()
         sdk.set_resolution(self._handle, roi.x, roi.y, roi.width, roi.height)
         self._roi = roi
+        b = self._bin_mode
+        self._unbinned_roi = ROI(roi.x * b, roi.y * b, roi.width * b, roi.height * b)
 
     def get_roi(self) -> ROI:
         self._require_connected()

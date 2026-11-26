@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from simple_astro_cap.camera.abc import Param
+from simple_astro_cap.camera.abc import ROI, Param
 from simple_astro_cap.camera.qhy.backend import QhyCamera
 from simple_astro_cap.camera.qhy.constants import QHYCCD_ERROR, ControlId
 from simple_astro_cap.camera.qhy.sdk import QhyError, QhySdk
@@ -48,6 +48,8 @@ def sdk(monkeypatch):
     fake.get_mem_length.return_value = W * H * 2
     fake.is_control_available.return_value = True
     fake.get_live_frame.return_value = None
+    fake.get_read_mode_names.return_value = ["Full Resolution"]
+    fake.get_read_mode.return_value = 0
     monkeypatch.setattr(QhyCamera, "_sdk", fake)
     monkeypatch.setattr(QhyCamera, "_sdk_initialized", True)
     return fake
@@ -159,6 +161,63 @@ def test_auto_exposure_reads_as_off_when_the_sdk_cannot_say(sdk):
     cam.connect(CAMERA)
     sdk.get_param.side_effect = QhyError("GetQHYCCDParam(88)", QHYCCD_ERROR)
     assert cam.get_auto_exposure() is False
+
+
+def test_hdr_is_only_offered_in_the_read_mode_where_the_sdk_obeys_it(sdk):
+    """The SDK reports CONTROL_HDR as available on every IMX585 body and
+    accepts writes to it, but ignores them outside the "Linearity HDR" read
+    mode (seen on a QHY5III585M with FPGA 23.11.11, which lacks that mode)."""
+    cam = QhyCamera()
+    cam.pre_open(CAMERA)
+    assert cam.get_pre_open_info().has_hdr is False
+    cam.connect(CAMERA)
+    assert cam.supports_hdr() is False
+    cam.disconnect()
+
+    sdk.get_read_mode_names.return_value = ["Full Resolution", "Linearity HDR"]
+    sdk.get_read_mode.return_value = 1
+    cam.connect(CAMERA)
+    assert cam.supports_hdr() is True
+
+
+def test_hdr_is_not_offered_when_the_read_modes_cannot_be_queried(sdk):
+    sdk.get_read_mode_names.side_effect = QhyError("GetQHYCCDNumberOfReadModes", QHYCCD_ERROR)
+    cam = QhyCamera()
+    cam.connect(CAMERA)
+    assert cam.supports_hdr() is False
+
+
+def test_connect_does_not_throttle_the_frame_rate(sdk):
+    """USB traffic 30 held a QHY5III585M to 6 fps at full frame; 0 gives 41."""
+    cam = QhyCamera()
+    cam.connect(CAMERA)
+    traffic = [call.args[2] for call in sdk.set_param.call_args_list
+               if call.args[1] == ControlId.USBTRAFFIC]
+    assert traffic == [0.0]
+
+
+def test_binning_keeps_the_region_chosen_at_connect(sdk):
+    """Seen on a QHY5III585M: 2x2 on a 1920x1080 region switched to the whole
+    sensor (1928x1090), and going back to 1x1 left it at full frame."""
+    region = ROI(8, 4, 16, 12)
+    cam = QhyCamera()
+    cam.set_connect_roi(region)
+    cam.connect(CAMERA)
+    cam.set_bin_mode(2)
+    assert cam.get_roi() == ROI(4, 2, 8, 6)
+    assert sdk.set_resolution.call_args.args[1:] == (4, 2, 8, 6)
+    cam.set_bin_mode(1)
+    assert cam.get_roi() == region
+    assert sdk.set_resolution.call_args.args[1:] == (8, 4, 16, 12)
+
+
+def test_pre_open_reports_the_deepest_bit_depth_not_the_last_one_used(sdk):
+    """GetQHYCCDChipInfo's bpp is the current transfer depth: 8 after an
+    8-bit session, although the camera does 16."""
+    sdk.get_chip_info.return_value = (0.0, 0.0, W, H, 2.9, 2.9, 8)
+    cam = QhyCamera()
+    cam.pre_open(CAMERA)
+    assert cam.get_pre_open_info().max_bit_depth == 16
 
 
 def _session(cam: QhyCamera) -> None:

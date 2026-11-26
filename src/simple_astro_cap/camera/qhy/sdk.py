@@ -119,6 +119,15 @@ class QhySdk:
         lib.SetQHYCCDReadMode.argtypes = [_Handle, c_uint32]
         lib.SetQHYCCDReadMode.restype = c_uint32
 
+        lib.GetQHYCCDReadMode.argtypes = [_Handle, POINTER(c_uint32)]
+        lib.GetQHYCCDReadMode.restype = c_uint32
+
+        lib.GetQHYCCDNumberOfReadModes.argtypes = [_Handle, POINTER(c_uint32)]
+        lib.GetQHYCCDNumberOfReadModes.restype = c_uint32
+
+        lib.GetQHYCCDReadModeName.argtypes = [_Handle, c_uint32, c_char_p]
+        lib.GetQHYCCDReadModeName.restype = c_uint32
+
         lib.InitQHYCCD.argtypes = [_Handle]
         lib.InitQHYCCD.restype = c_uint32
 
@@ -266,6 +275,28 @@ class QhySdk:
         ret = self._lib.SetQHYCCDReadMode(handle, c_uint32(mode))
         if ret != QHYCCD_SUCCESS:
             raise QhyError("SetQHYCCDReadMode", ret)
+
+    def get_read_mode(self, handle: _Handle) -> int:
+        mode = c_uint32()
+        ret = self._lib.GetQHYCCDReadMode(handle, byref(mode))
+        if ret != QHYCCD_SUCCESS:
+            raise QhyError("GetQHYCCDReadMode", ret)
+        return mode.value
+
+    def get_read_mode_names(self, handle: _Handle) -> list[str]:
+        """Names of the camera's read modes, indexed by mode number."""
+        count = c_uint32()
+        ret = self._lib.GetQHYCCDNumberOfReadModes(handle, byref(count))
+        if ret != QHYCCD_SUCCESS:
+            raise QhyError("GetQHYCCDNumberOfReadModes", ret)
+        names = []
+        for mode in range(count.value):
+            name = ctypes.create_string_buffer(256)
+            ret = self._lib.GetQHYCCDReadModeName(handle, c_uint32(mode), name)
+            if ret != QHYCCD_SUCCESS:
+                raise QhyError("GetQHYCCDReadModeName", ret)
+            names.append(name.value.decode(errors="replace"))
+        return names
 
     def init_camera(self, handle: _Handle) -> None:
         ret = self._lib.InitQHYCCD(handle)

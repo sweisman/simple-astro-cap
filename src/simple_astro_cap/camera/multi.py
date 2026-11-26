@@ -32,6 +32,7 @@ class MultiCamera(CameraBase):
         self._backends: list[CameraBase] = []
         self._camera_map: dict[str, CameraBase] = {}  # camera_id -> backend
         self._active: CameraBase | None = None
+        self._connect_settings: dict[str, object] = {}  # backend setter -> value
         # Vendor SDKs are called from both the GUI thread (params) and the
         # harness worker (frames); ctypes releases the GIL, so serialize them.
         self._lock = threading.RLock()
@@ -146,16 +147,21 @@ class MultiCamera(CameraBase):
 
     # --- Delegated to active backend ---
 
+    # Held here and handed over in connect(): after a disconnect there is no
+    # active backend, so passing them on at once dropped them and the camera
+    # reconnected with the previous session's bit depth and region.
+
     def set_connect_bit_depth(self, bit_depth: int) -> None:
-        if self._active and hasattr(self._active, 'set_connect_bit_depth'):
-            self._active.set_connect_bit_depth(bit_depth)
+        self._connect_settings["set_connect_bit_depth"] = bit_depth
 
     def set_connect_roi(self, roi: ROI) -> None:
-        if self._active and hasattr(self._active, 'set_connect_roi'):
-            self._active.set_connect_roi(roi)
+        self._connect_settings["set_connect_roi"] = roi
 
     def connect(self, camera_id: str) -> None:
         backend = self._get_backend(camera_id)
+        for setter, value in self._connect_settings.items():
+            if hasattr(backend, setter):
+                getattr(backend, setter)(value)
         backend.connect(camera_id)
         self._active = backend
 
