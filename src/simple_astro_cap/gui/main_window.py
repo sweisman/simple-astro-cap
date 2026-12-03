@@ -413,6 +413,9 @@ class MainWindow(QMainWindow):
             # Set pre-connect parameters if the backend supports it
             if hasattr(self._camera, 'set_connect_bit_depth'):
                 self._camera.set_connect_bit_depth(bit_depth)
+            # A camera whose HDR is a read mode (QHY) takes it at connect.
+            if hasattr(self._camera, 'set_connect_hdr'):
+                self._camera.set_connect_hdr(bit_depth == 16 and self._settings.hdr)
             if hasattr(self._camera, 'set_connect_roi') and resolution:
                 roi_w, roi_h = resolution
                 # A smaller resolution is the middle of the sensor, on the
@@ -989,6 +992,9 @@ class MainWindow(QMainWindow):
         if not self._camera.supports_hdr():
             self._set_soft_hdr(enabled)
             return
+        if self._camera.hdr_needs_reconnect() and self._camera.get_hdr() != enabled:
+            self._reconnect_for_hdr(enabled)
+            return
         was_running = self._harness and self._harness.is_running()
         if was_running:
             if not self._harness.stop():
@@ -1007,6 +1013,24 @@ class MainWindow(QMainWindow):
         if was_running:
             self._restart_live()
         self._status_hdr.setText("HDR" if enabled else "")
+
+    def _reconnect_for_hdr(self, enabled: bool) -> None:
+        """A camera whose HDR is fixed at connect (a QHY read mode): reconnect
+        with the other choice. The connect path re-applies everything else."""
+        previous = self._settings.hdr
+        if not self._connecting:
+            self._settings.hdr = enabled
+            self._on_disconnect()
+            if not self._camera.is_connected():
+                self._on_connect()  # ticks the checkbox again if HDR came up
+                return
+        # Asked for during a connect that did not give it, or the disconnect
+        # was put off (capture still stopping): leave the camera as it is.
+        self._settings.hdr = previous
+        self._camera_panel.hdr_check.blockSignals(True)
+        self._camera_panel.hdr_check.setChecked(self._camera.get_hdr())
+        self._camera_panel.hdr_check.blockSignals(False)
+        self._status_rec.setText("HDR unchanged: the camera could not be reconnected just now")
 
     def _on_orientation_changed(self, portrait: bool) -> None:
         self._portrait = portrait

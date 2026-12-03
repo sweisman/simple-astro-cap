@@ -157,6 +157,9 @@ class MultiCamera(CameraBase):
     def set_connect_roi(self, roi: ROI) -> None:
         self._connect_settings["set_connect_roi"] = roi
 
+    def set_connect_hdr(self, enabled: bool) -> None:
+        self._connect_settings["set_connect_hdr"] = enabled
+
     def connect(self, camera_id: str) -> None:
         backend = self._get_backend(camera_id)
         for setter, value in self._connect_settings.items():
@@ -225,6 +228,9 @@ class MultiCamera(CameraBase):
 
     def supports_hdr(self) -> bool:
         return self._active.supports_hdr() if self._active else False
+
+    def hdr_needs_reconnect(self) -> bool:
+        return self._active.hdr_needs_reconnect() if self._active else False
 
     def set_hdr(self, enabled: bool) -> None:
         with self._sdk():

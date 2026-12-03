@@ -721,7 +721,8 @@ class CameraPanel(QGroupBox):
             self.hdr_check.setToolTip("Turn off hardware auto-exposure/auto-gain first")
         elif self._hdr_native:
             self.hdr_check.setToolTip(
-                "Sensor dual-gain HDR: applies to live view, recordings and snaps"
+                "Sensor dual-gain HDR: applies to live view, recordings and snaps. "
+                "Some cameras reconnect to change it (a second or two)."
             )
         else:
             self.hdr_check.setToolTip(

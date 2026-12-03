@@ -76,6 +76,8 @@ class QhyCamera(CameraBase):
         # Pre-connect settings (must be set before connect)
         self._pending_bit_depth: int = 8
         self._pending_roi: ROI | None = None
+        self._pending_hdr = False
+        self._hdr_active = False  # connected in the camera's HDR read mode
 
     @classmethod
     def _get_sdk(cls, lib_path: str | None = None) -> QhySdk:
@@ -151,7 +153,7 @@ class QhyCamera(CameraBase):
                 self._pre_open_handle, ControlId.CAM_16BITS) else 8,
             is_color=is_color,
             bayer_pattern="RGGB" if is_color else "",
-            has_hdr=self._hdr_ready(sdk, self._pre_open_handle),
+            has_hdr=self._hdr_read_mode(sdk, self._pre_open_handle) is not None,
         )
 
     def get_pre_open_info(self) -> CameraInfo | None:
@@ -164,6 +166,11 @@ class QhyCamera(CameraBase):
     def set_connect_roi(self, roi: ROI | None) -> None:
         """Set ROI to use on next connect. None = full sensor. Must be called before connect()."""
         self._pending_roi = roi
+
+    def set_connect_hdr(self, enabled: bool) -> None:
+        """Use the camera's HDR read mode on the next connect, if it has one
+        and the connect is 16-bit. Must be called before connect()."""
+        self._pending_hdr = enabled
 
     def connect(self, camera_id: str) -> None:
         if self._connected:
@@ -193,8 +200,17 @@ class QhyCamera(CameraBase):
 
     def _configure_opened(self, sdk: QhySdk, camera_id: str) -> None:
         # Must set stream mode BEFORE InitQHYCCD
-        # NOTE: Do NOT call set_read_mode — AstroDMx doesn't and it works.
         sdk.set_stream_mode(self._handle, StreamMode.LIVE)
+        # The read mode can only be chosen here, before InitQHYCCD, and it is
+        # what turns native HDR on or off. A camera with no HDR read mode is
+        # left alone: AstroDMx never sets a read mode and those cameras work.
+        hdr_mode = self._hdr_read_mode(sdk, self._handle, explain=True)
+        self._hdr_active = False
+        if hdr_mode is not None:
+            self._hdr_active = self._pending_hdr and self._pending_bit_depth == 16
+            sdk.set_read_mode(self._handle, hdr_mode if self._hdr_active else 0)
+            log.info("Read mode %d (native HDR %s)", hdr_mode if self._hdr_active else 0,
+                     "on" if self._hdr_active else "off")
         sdk.init_camera(self._handle)
 
         # Query chip info
@@ -213,7 +229,7 @@ class QhyCamera(CameraBase):
             max_bit_depth=16 if sdk.is_control_available(self._handle, ControlId.CAM_16BITS) else 8,
             is_color=is_color,
             bayer_pattern="RGGB" if is_color else "",
-            has_hdr=self._hdr_ready(sdk, self._handle, explain=True),
+            has_hdr=hdr_mode is not None,
         )
 
         # Allocate frame buffer
@@ -255,6 +271,8 @@ class QhyCamera(CameraBase):
             if sdk.is_control_available(self._handle, ctrl):
                 sdk.set_param(self._handle, ctrl, val)
                 log.info("Set default %s: %.0f", name, val)
+        if self._hdr_active:
+            sdk.set_param(self._handle, ControlId.CONTROL_HDR, float(HdrMode.SPLICE))
 
         self._connected = True
         self._pending_traffic = None
@@ -273,6 +291,7 @@ class QhyCamera(CameraBase):
             pass
         self._handle = None
         self._connected = False
+        self._hdr_active = False
         self._info = None
         self._frame_buf = None
 
@@ -397,71 +416,58 @@ class QhyCamera(CameraBase):
     # Only IMX585-based bodies (QHY5III585, MiniCam8) report CONTROL_HDR.
 
     @staticmethod
-    def _hdr_ready(sdk: QhySdk, handle, explain: bool = False) -> bool:
-        """True when writing CONTROL_HDR would actually change the output.
+    def _hdr_read_mode(sdk: QhySdk, handle, explain: bool = False) -> int | None:
+        """The camera's HDR read mode, or None if it has none.
 
         IsQHYCCDControlAvailable(CONTROL_HDR) is true on every IMX585 body, and
         SetQHYCCDParam accepts the control and reports success, but the SDK
         only acts on it in the camera's "Linearity HDR" read mode (in "Full
         Resolution" QHY5III585::SetHDRStatus returns at once). That read mode
-        exists only with FPGA firmware 24.12.5 or later, and a read mode has
-        to be selected before InitQHYCCD. Nothing selects it yet, so until
-        that is added this is False on every camera.
+        exists only with FPGA firmware 24.12.5 or later.
         """
         if not sdk.is_control_available(handle, ControlId.CONTROL_HDR):
-            return False
+            return None
         try:
             names = sdk.get_read_mode_names(handle)
-            current = sdk.get_read_mode(handle)
         except QhyError as e:
             log.debug("Could not query read modes: %s", e)
-            return False
-        ready = current < len(names) and "HDR" in names[current].upper()
-        if explain and not ready:
-            if any("HDR" in name.upper() for name in names):
-                log.info("Native HDR off: camera is in read mode %r of %s",
-                         names[current] if current < len(names) else current, names)
-            else:
-                log.info("Native HDR unavailable: this camera's firmware offers no "
-                         "HDR read mode (read modes: %s)", names)
-        return ready
+            return None
+        for mode, name in enumerate(names):
+            if "HDR" in name.upper():
+                return mode
+        if explain:
+            log.info("Native HDR unavailable: this camera's firmware offers no "
+                     "HDR read mode (read modes: %s)", names)
+        return None
 
     def supports_hdr(self) -> bool:
+        """The camera has an HDR read mode. Whether it is in use: get_hdr()."""
         self._require_connected()
         return self._info.has_hdr  # type: ignore[union-attr]
 
-    def set_hdr(self, enabled: bool) -> None:
-        """Turn native HDR on or off.
+    def hdr_needs_reconnect(self) -> bool:
+        """Native HDR is a read mode, fixed at connect: set_connect_hdr(), then reconnect."""
+        return True
 
-        Enabling writes CALIBRATE rather than SPLICE: the SDK derives k/b for
-        the low channel from the sensor and then splices with those values.
-        Writing SPLICE directly would reuse whatever k/b are already loaded,
-        which on a fresh session are unset — QHY warns that bad k/b produce
-        image banding. The SDK moves itself out of CALIBRATE once it has the
-        values, so get_hdr() may read back either CALIBRATE or SPLICE.
+    def set_hdr(self, enabled: bool) -> None:
+        """Confirm the HDR state chosen at connect; it cannot be changed here.
+
+        Seen on a QHY5III585M (FPGA 24-12-6) in the Linearity HDR read mode:
+        SPLICE merges the two gain channels and re-fits k/b about twice a
+        second from the scene; OFF still merges, with k/b frozen; CALIBRATE
+        returns the low-gain channel alone and stays there. So "on" is SPLICE,
+        and "off" is the other read mode, which needs a reconnect.
         """
         self._require_connected()
-        sdk = self._get_sdk()
-        mode = HdrMode.CALIBRATE if enabled else HdrMode.OFF
-        sdk.set_param(self._handle, ControlId.CONTROL_HDR, float(mode))
-        log.info("Native HDR %s (mode %d)", "enabled" if enabled else "disabled", mode)
-
-    def recalibrate_hdr(self) -> None:
-        """Re-derive the low-channel k/b. Use after a gain or offset change."""
-        self._require_connected()
-        sdk = self._get_sdk()
-        sdk.set_param(self._handle, ControlId.CONTROL_HDR, float(HdrMode.CALIBRATE))
-        log.info("Native HDR recalibration requested")
+        if enabled != self._hdr_active:
+            raise RuntimeError("Native HDR is chosen at connect on this camera: "
+                               "set_connect_hdr() and reconnect")
+        if enabled:
+            self._get_sdk().set_param(self._handle, ControlId.CONTROL_HDR, float(HdrMode.SPLICE))
+            log.info("Native HDR on (Linearity HDR read mode, splicing)")
 
     def get_hdr(self) -> bool:
-        if not self._connected:
-            return False
-        sdk = self._get_sdk()
-        try:
-            # Both SPLICE and CALIBRATE mean HDR is active; only OFF is off.
-            return sdk.get_param(self._handle, ControlId.CONTROL_HDR) != float(HdrMode.OFF)
-        except Exception:
-            return False
+        return self._connected and self._hdr_active
 
     def get_sensor_temperature(self) -> float | None:
         if not self._connected:

@@ -119,11 +119,15 @@ class SimCamera(CameraBase):
     """Test-pattern camera for GUI development without hardware.
 
     ``native_hdr=False`` gives a camera with no sensor HDR mode, which is what
-    software HDR is for (``--sim-no-hdr``).
+    software HDR is for (``--sim-no-hdr``). ``hdr_at_connect=True`` gives one
+    whose HDR is fixed at connect, as on a QHY, where it is a read mode.
     """
 
-    def __init__(self, native_hdr: bool = True) -> None:
+    def __init__(self, native_hdr: bool = True, hdr_at_connect: bool = False) -> None:
         self._info = _SIM_INFO if native_hdr else dataclasses.replace(_SIM_INFO, has_hdr=False)
+        self._hdr_at_connect = hdr_at_connect
+        self._pending_hdr = False
+        self.connects = 0  # how many times connect() ran
         self._connected = False
         self._live = False
         self._exposure_us = 10000.0
@@ -156,10 +160,17 @@ class SimCamera(CameraBase):
     def set_connect_bit_depth(self, bits: int) -> None:
         self._bit_depth = bits
 
+    def set_connect_hdr(self, enabled: bool) -> None:
+        self._pending_hdr = enabled
+
     def connect(self, camera_id: str) -> None:
         if self._pending_roi is not None:
             self._roi = self._pending_roi
             self._pending_roi = None
+        if self._hdr_at_connect:
+            self._hdr = self._pending_hdr and self._info.has_hdr and self._bit_depth == 16
+            self._card_brightness = -1.0  # force re-render
+        self.connects += 1
         self._connected = True
         self._usb_traffic = 0.0  # as the real backends: their default at every connect
         self._seq = 0
@@ -204,7 +215,12 @@ class SimCamera(CameraBase):
     def supports_hdr(self) -> bool:
         return self._info.has_hdr
 
+    def hdr_needs_reconnect(self) -> bool:
+        return self._hdr_at_connect
+
     def set_hdr(self, enabled: bool) -> None:
+        if self._hdr_at_connect and enabled != self._hdr:
+            raise RuntimeError("Native HDR is chosen at connect on this camera")
         self._hdr = enabled
         self._card_brightness = -1.0  # force re-render
 

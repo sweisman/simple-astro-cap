@@ -12,7 +12,7 @@ import pytest
 
 from simple_astro_cap.camera.abc import ROI, Param
 from simple_astro_cap.camera.qhy.backend import QhyCamera
-from simple_astro_cap.camera.qhy.constants import QHYCCD_ERROR, ControlId
+from simple_astro_cap.camera.qhy.constants import QHYCCD_ERROR, ControlId, HdrMode
 from simple_astro_cap.camera.qhy.sdk import QhyError, QhySdk
 from simple_astro_cap.pipeline.simple import SimpleHarness
 
@@ -163,21 +163,67 @@ def test_auto_exposure_reads_as_off_when_the_sdk_cannot_say(sdk):
     assert cam.get_auto_exposure() is False
 
 
-def test_hdr_is_only_offered_in_the_read_mode_where_the_sdk_obeys_it(sdk):
+HDR_MODES = ["Full Resolution", "Linearity HDR"]
+
+
+def test_hdr_is_offered_when_the_camera_has_an_hdr_read_mode(sdk):
     """The SDK reports CONTROL_HDR as available on every IMX585 body and
     accepts writes to it, but ignores them outside the "Linearity HDR" read
-    mode (seen on a QHY5III585M with FPGA 23.11.11, which lacks that mode)."""
+    mode. A QHY5III585M listed only "Full Resolution" with FPGA 23.11.11 and
+    both modes with 24.12.6."""
     cam = QhyCamera()
     cam.pre_open(CAMERA)
     assert cam.get_pre_open_info().has_hdr is False
+    cam.set_connect_bit_depth(16)
+    cam.set_connect_hdr(True)
     cam.connect(CAMERA)
-    assert cam.supports_hdr() is False
+    assert cam.supports_hdr() is False and cam.get_hdr() is False
+    sdk.set_read_mode.assert_not_called()       # a camera without the mode is left alone
     cam.disconnect()
 
-    sdk.get_read_mode_names.return_value = ["Full Resolution", "Linearity HDR"]
-    sdk.get_read_mode.return_value = 1
+    sdk.get_read_mode_names.return_value = HDR_MODES
+    cam.pre_open(CAMERA)
+    assert cam.get_pre_open_info().has_hdr is True
+    cam.set_connect_hdr(False)
     cam.connect(CAMERA)
-    assert cam.supports_hdr() is True
+    assert cam.supports_hdr() is True and cam.get_hdr() is False
+
+
+def test_hdr_is_the_read_mode_chosen_before_the_camera_is_initialised(sdk):
+    sdk.get_read_mode_names.return_value = HDR_MODES
+    cam = QhyCamera()
+    cam.set_connect_bit_depth(16)
+    cam.set_connect_hdr(True)
+    cam.connect(CAMERA)
+    order = [c[0] for c in sdk.mock_calls if c[0] in ("set_stream_mode", "set_read_mode", "init_camera")]
+    assert order == ["set_stream_mode", "set_read_mode", "init_camera"]
+    assert sdk.set_read_mode.call_args.args[1] == 1
+    assert cam.get_hdr() is True and cam.hdr_needs_reconnect() is True
+    # On is "splice". "Calibrate" returned the low-gain channel alone on the camera.
+    cam.set_hdr(True)
+    written = {c.args[2] for c in sdk.set_param.call_args_list if c.args[1] == ControlId.CONTROL_HDR}
+    assert written == {float(HdrMode.SPLICE)}
+    with pytest.raises(RuntimeError, match="reconnect"):
+        cam.set_hdr(False)
+    cam.disconnect()
+    assert cam.get_hdr() is False
+
+    cam.set_connect_hdr(False)
+    cam.connect(CAMERA)
+    assert sdk.set_read_mode.call_args.args[1] == 0     # back to Full Resolution, not left in HDR
+    assert cam.get_hdr() is False
+    cam.set_hdr(False)                                  # confirming what connect chose is fine
+    with pytest.raises(RuntimeError, match="reconnect"):
+        cam.set_hdr(True)
+
+
+def test_the_hdr_read_mode_is_not_taken_at_8_bit(sdk):
+    sdk.get_read_mode_names.return_value = HDR_MODES
+    cam = QhyCamera()
+    cam.set_connect_bit_depth(8)
+    cam.set_connect_hdr(True)
+    cam.connect(CAMERA)
+    assert sdk.set_read_mode.call_args.args[1] == 0 and cam.get_hdr() is False
 
 
 def test_hdr_is_not_offered_when_the_read_modes_cannot_be_queried(sdk):

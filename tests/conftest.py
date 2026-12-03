@@ -71,7 +71,8 @@ def close_window(app, win) -> None:
 
 
 def open_window(tmp_path, monkeypatch, *, native_hdr: bool = True, bits: int = 8,
-                size: tuple[int, int] = (32, 24), connect: bool = True):
+                size: tuple[int, int] = (32, 24), connect: bool = True,
+                hdr_at_connect: bool = False):
     """A MainWindow on the simulator, connected; see the ``window`` fixture."""
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication, QMessageBox
@@ -90,7 +91,7 @@ def open_window(tmp_path, monkeypatch, *, native_hdr: bool = True, bits: int = 8
     # would block the test run for good.
     monkeypatch.setattr(QMessageBox, "question",
                         lambda *args, **kwargs: QMessageBox.StandardButton.No)
-    win = MainWindow(SimCamera(native_hdr=native_hdr))
+    win = MainWindow(SimCamera(native_hdr=native_hdr, hdr_at_connect=hdr_at_connect))
     win._recording_panel.output_dir_edit.setText(str(tmp_path / "captures"))
     win._recording_panel.format_combo.setCurrentText("PNG")
     panel = win._camera_panel

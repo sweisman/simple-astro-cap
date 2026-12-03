@@ -208,8 +208,17 @@ class CameraBase(ABC):
         """Return True if the camera has a native (sensor/SDK) HDR mode."""
         return False
 
+    def hdr_needs_reconnect(self) -> bool:
+        """True if native HDR is fixed at connect: the backend then has
+        set_connect_hdr(), and changing HDR means reconnecting."""
+        return False
+
     def set_hdr(self, enabled: bool) -> None:
-        """Enable or disable native HDR. Call with live streaming stopped."""
+        """Enable or disable native HDR. Call with live streaming stopped.
+
+        Where hdr_needs_reconnect() is true this can only confirm the state
+        chosen at connect; asking for the other one is an error.
+        """
         raise NotImplementedError("Native HDR not supported by this backend")
 
     def get_hdr(self) -> bool:

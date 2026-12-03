@@ -79,8 +79,13 @@ class HdrMode(IntEnum):
     Not a boolean. From qhyccdstruct.h: "HDR status 0:As-is output
     1:Splice according to k and b values 2:Calculate k and b, only once".
 
-    CALIBRATE derives k/b from the sensor and then splices with them; SPLICE
-    reuses whatever k/b are already loaded, which on a fresh session are unset.
+    What a QHY5III585M (FPGA 24-12-6) did in its Linearity HDR read mode, the
+    only place the control acts, with a lit scene (scripts/hw_check.py hdr):
+    SPLICE merges the two channels and re-fits k/b about twice a second (k
+    near 16.5, b near -6200; 17.8 and -7150 until there is light to fit).
+    OFF also merges, with k/b frozen. CALIBRATE returns the low-gain channel
+    alone, 12-bit data shifted up, and stays there. Turning HDR on is
+    therefore SPLICE; turning it off is leaving the read mode.
     """
 
     OFF = 0

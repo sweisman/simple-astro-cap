@@ -52,6 +52,54 @@ def test_a_camera_with_sensor_hdr_keeps_the_hardware_checkbox(window):
     assert panel.star_gain_spin.isHidden()
 
 
+def test_a_camera_whose_hdr_is_fixed_at_connect_reconnects_to_change_it(tmp_path, monkeypatch):
+    """A QHY's HDR is a read mode, chosen before the camera is initialised."""
+    app, win, dialogs = open_window(tmp_path, monkeypatch, hdr_at_connect=True, bits=16, size=(160, 120))
+    try:
+        cam, panel = win._camera, win._camera_panel
+        assert panel.hdr_check.text() == "HDR" and panel.hdr_check.isEnabled()
+        assert panel.star_gain_spin.isHidden() and win._soft_hdr is None     # hardware is preferred
+        assert cam.connects == 1 and not cam.get_hdr()
+        roi = cam.get_roi()
+
+        panel.hdr_check.setChecked(True)
+        assert cam.connects == 2 and cam.is_connected() and cam.get_hdr()
+        assert panel.hdr_check.isChecked() and win._status_hdr.text() == "HDR"
+        assert cam.get_roi() == roi and win._harness.is_running()
+        assert win._settings.hdr is True and win._soft_hdr is None
+
+        panel.hdr_check.setChecked(False)
+        assert cam.connects == 3 and cam.is_connected() and not cam.get_hdr()
+        assert not panel.hdr_check.isChecked() and win._status_hdr.text() == ""
+        assert cam.get_roi() == roi and win._harness.is_running()
+        assert win._settings.hdr is False and dialogs == []
+    finally:
+        shut_window(app, win)
+
+
+def test_a_saved_hdr_setting_connects_such_a_camera_in_hdr_the_first_time(tmp_path, monkeypatch):
+    app, win, _ = open_window(tmp_path, monkeypatch, hdr_at_connect=True, bits=16, connect=False)
+    try:
+        win._settings.hdr = True
+        win._on_connect()
+        assert win._camera.connects == 1 and win._camera.get_hdr()
+        assert win._camera_panel.hdr_check.isChecked() and win._status_hdr.text() == "HDR"
+    finally:
+        shut_window(app, win)
+
+
+def test_such_a_camera_is_not_put_in_hdr_at_8_bit(tmp_path, monkeypatch):
+    app, win, _ = open_window(tmp_path, monkeypatch, hdr_at_connect=True, bits=8, connect=False)
+    try:
+        win._settings.hdr = True
+        win._on_connect()
+        assert win._camera.connects == 1 and not win._camera.get_hdr()
+        assert not win._camera_panel.hdr_check.isChecked() and not win._camera_panel.hdr_check.isEnabled()
+        assert win._settings.hdr is True        # kept for the next 16-bit connect
+    finally:
+        shut_window(app, win)
+
+
 def test_ticking_hdr_alternates_the_gain_and_shows_merged_frames(soft):
     app, win = soft
     win._camera_panel.hdr_check.setChecked(True)

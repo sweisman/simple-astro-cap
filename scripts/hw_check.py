@@ -5,7 +5,8 @@
     python scripts/hw_check.py live --bits 16 --roi 1920x1080 --bin 2
     python scripts/hw_check.py params               # USB traffic, exposure, gain, offset sweeps
     python scripts/hw_check.py reconnect            # connect/disconnect cycles in one process
-    python scripts/hw_check.py hdr --exp 20000      # QHY native HDR (IMX585 bodies)
+    python scripts/hw_check.py hdr --readmode 1 --exp 150000   # QHY native HDR: step the HDR control
+    python scripts/hw_check.py hdrpath --exp 150000            # native HDR on, off, on, as the window does it
 
 Pick the camera with --cam (substring of its id, default "QHY").
 
@@ -123,6 +124,7 @@ def grab(cam, secs: float, label: str, tick=None, start: bool = True, stop: bool
     t0 = time.monotonic()
     stamps, seqs, last, t_first, slowest = [], [], None, None, 0.0
     shapes, zero_frames = set(), 0
+    repeats, last_sample = 0, None  # frames whose sampled pixels equal the frame before: not a new exposure
     next_tick = 0.5
     while (now := time.monotonic()) - t0 < secs:
         f = cam.get_live_frame(timeout_ms=100)
@@ -139,6 +141,9 @@ def grab(cam, secs: float, label: str, tick=None, start: bool = True, stop: bool
         seqs.append(f.sequence)
         shapes.add(f"{f.width}x{f.height}")
         zero_frames += not f.data.any()
+        sample = f.data[::37, ::41].tobytes()
+        repeats += sample == last_sample
+        last_sample = sample
         last = f
     dropped = getattr(getattr(cam, "_active", None), "sdk_dropped_frames", lambda: None)()
     if stop:
@@ -158,7 +163,7 @@ def grab(cam, secs: float, label: str, tick=None, start: bool = True, stop: bool
         gaps = int((np.diff(np.array(seqs)) != 1).sum())
         say(f"[{label}] frames={n} first_after={t_first:.2f}s fps={1000 / iv.mean():.2f} "
             f"interval_ms min/med/max={iv.min():.1f}/{np.median(iv):.1f}/{iv.max():.1f} "
-            f"slowest_call={slowest * 1000:.0f}ms seq_gaps={gaps}")
+            f"slowest_call={slowest * 1000:.0f}ms seq_gaps={gaps} repeated_frames={repeats}")
     if last is not None:
         say("   ", stats(last))
     return last
@@ -223,18 +228,29 @@ def qhy_versions(sdk, h) -> str:
             f"FPGA (yy.mm.dd.sub) {'.'.join(str(b) for b in fpga[:4])} (ret {ret})")
 
 
-def qhy_force_read_mode(mode: int) -> None:
-    """Make the next connect select a read mode (the backend never sets one)."""
-    from simple_astro_cap.camera.qhy.backend import QhyCamera
-    sdk = QhyCamera._ensure_init(None)
-    original = sdk.set_stream_mode
+def splice_profile(data) -> str:
+    """Where a native-HDR frame goes from the high-gain channel to the low-gain one.
 
-    def with_read_mode(handle, stream_mode):
-        original(handle, stream_mode)
-        sdk.set_read_mode(handle, mode)
-        say(f"read mode {mode} selected before init")
-
-    sdk.set_stream_mode = with_read_mode
+    The merged frame has single-count steps while the high-gain channel is in
+    range and steps of about k (the gain ratio) above it. A wrong k or b shows
+    as a jump in value at the change, or as pixel counts that do not run on
+    smoothly across it (use a blurred or otherwise smooth scene).
+    """
+    values, counts = np.unique(data, return_counts=True)
+    steps = np.diff(values.astype(np.int64))
+    coarse = steps > 4
+    run = coarse[:-4] & coarse[1:-3] & coarse[2:-2] & coarse[3:-1] & coarse[4:] if len(steps) > 8 else coarse[:0]
+    if not run.any():
+        return "single-count steps throughout: no pixel above the high-gain channel's range"
+    i = int(np.flatnonzero(run)[0])
+    top = int(values[i])
+    if counts[values > top].sum() < data.size / 2000:  # a thin tail of bright pixels is not a second channel
+        return f"single-count steps up to {top}; under 0.05% of the frame is above (too few to judge the join)"
+    below = int(counts[(values > top - 512) & (values <= top)].sum())
+    above = int(counts[(values > top) & (values <= top + 512)].sum())
+    return (f"single-count steps up to {top}, a step of {int(steps[i])} there, then steps of about "
+            f"{float(np.median(steps[i:])):.1f}; pixels in the 512 counts below/above: {below}/{above}; "
+            f"{float(counts[values > top].sum()) / data.size:.1%} of the frame is above")
 
 
 def qhy_hdr_controls(sdk, h) -> str:
@@ -842,7 +858,7 @@ def stage_hdr(args) -> None:
     cam = MultiCamera()
     cid = find(cam, args.cam)
     if args.readmode is not None:
-        qhy_force_read_mode(args.readmode)
+        cam.set_connect_hdr(args.readmode != 0)  # the backend picks the camera's HDR read mode
     connect(cam, cid, bits=args.bits, roi_wh=args.roi)
     q, sdk, h = qhy_raw(cam)
     say("read modes:", qhy_read_modes(sdk, h))
@@ -869,10 +885,42 @@ def stage_hdr(args) -> None:
         say("    controls:", " | ".join(trace))
         say(f"    gain {cam.get_gain():g} offset {cam.get_param(Param.OFFSET):g}")
         if f is not None:
+            say("    splice:", splice_profile(f.data))
             preview(f, f"{args.name}_{step}_mode{mode}")
             np.save(OUT / f"{args.name}_{step}_mode{mode}.npy", f.data)
     cam.disconnect()
     say("disconnected")
+
+
+def stage_hdrpath(args) -> None:
+    """Native HDR the way the window uses it: the read mode chosen at connect,
+    then a reconnect without it and one with it again (ticking the checkbox).
+    Use a lit scene; --exp sets the exposure, --roi a smaller region."""
+    cam = MultiCamera()
+    cid = find(cam, args.cam)
+    for want in [v.strip() == "1" for v in (args.ops or "1,0,1").split(",")]:  # --ops 0,1,0 for another order
+        cam.set_connect_hdr(want)
+        connect(cam, cid, bits=16, roi_wh=args.roi)
+        q, sdk, h = qhy_raw(cam)
+        say(f"asked for HDR {'on' if want else 'off'}: supports_hdr={cam.supports_hdr()} "
+            f"get_hdr={cam.get_hdr()} | read modes: {qhy_read_modes(sdk, h)} | {qhy_hdr_controls(sdk, h)}")
+        if cam.get_hdr():
+            cam.set_hdr(True)  # as the window does after connecting
+        if args.exp is not None:
+            cam.set_exposure(args.exp)
+        f = grab(cam, args.secs, f"HDR {'on' if want else 'off'}")
+        if f is not None:
+            say("    splice:", splice_profile(f.data))
+            say("    controls:", qhy_hdr_controls(sdk, h), f"| gain {cam.get_gain():g}")
+        if args.exp is not None and args.reexp:
+            sent = []
+
+            def again(t, sent=sent):
+                if not sent:
+                    sent.append(cam.set_exposure(args.exp))
+
+            grab(cam, args.secs, "same, exposure sent again once streaming", tick=again)
+        timed("disconnect", cam.disconnect)
 
 
 def verify_ser(path: Path) -> None:
@@ -1196,6 +1244,70 @@ def stage_prof(args) -> None:
     win.close()
     pump(0.3)
     shutil.rmtree(work, ignore_errors=True)
+
+
+def stage_hdrnative(args) -> None:
+    """Native HDR in the real window: connect at 16-bit, tick HDR (the window
+    reconnects in the camera's HDR read mode), untick (it reconnects back)."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from simple_astro_cap import settings
+    from simple_astro_cap.gui.main_window import MainWindow
+
+    work = OUT / "hdrnative"
+    work.mkdir(parents=True, exist_ok=True)
+    settings._SETTINGS_DIR, settings._SETTINGS_FILE = work, work / "settings.json"
+    settings._SETTINGS_FILE.unlink(missing_ok=True)
+    QMessageBox.critical = QMessageBox.warning = lambda *a, **k: say("DIALOG:", a[2])
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(MultiCamera())
+    win.resize(1400, 900)
+    win.show()
+    panel = win._camera_panel
+
+    def pump(secs: float) -> None:
+        end = time.monotonic() + secs
+        while time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.002)
+
+    def pick(combo, want: str) -> None:
+        for i in range(combo.count()):
+            if want.lower() in combo.itemText(i).lower():
+                combo.setCurrentIndex(i)
+                return
+
+    def report(label: str) -> None:
+        cam = win._camera
+        say(f"{label}: connected={cam.is_connected()} hdr={cam.get_hdr()} | checkbox '{panel.hdr_check.text()}' "
+            f"ticked={panel.hdr_check.isChecked()} enabled={panel.hdr_check.isEnabled()} "
+            f"star gain shown={not panel.star_gain_spin.isHidden()} gain enabled={panel.gain_spin.isEnabled()}")
+        if cam.is_connected():
+            say(f"    status bar: '{win._status_hdr.text()}' | {win._status_fps.text()} | {win._status_res.text()} "
+                f"| exposure {cam.get_exposure():g} gain {cam.get_gain():g} roi {cam.get_roi()}")
+
+    pick(panel.camera_combo, args.cam)
+    pump(0.2)
+    pick(panel.bit_depth_combo, "16")
+    if args.roi:
+        panel.resolution_combo.addItem("test", args.roi)
+        panel.resolution_combo.setCurrentIndex(panel.resolution_combo.count() - 1)
+    win._on_connect()
+    if args.exp:
+        panel.display_exposure_us(args.exp)
+        win._on_exposure_changed(args.exp)
+    pump(args.secs)
+    report("connected")
+    for tick in (True, False, True):
+        timed(f"HDR checkbox -> {tick}", panel.hdr_check.setChecked, tick)
+        pump(args.secs)
+        report(f"HDR {'ticked' if tick else 'unticked'}")
+    win._on_disconnect()
+    pump(0.5)
+    win.close()
+    pump(0.5)
+    say("closed")
 
 
 def stage_hdrwin(args) -> None:
@@ -1539,7 +1651,8 @@ def stage_unplug(args) -> None:
 
 STAGES = {"gui": stage_gui, "prof": stage_prof, "roi": stage_roi, "unplug": stage_unplug,
           "info": stage_info, "live": stage_live, "reconnect": stage_reconnect,
-          "params": stage_params, "hdr": stage_hdr, "cycle": stage_cycle, "seq": stage_seq,
+          "params": stage_params, "hdr": stage_hdr, "hdrpath": stage_hdrpath, "hdrnative": stage_hdrnative,
+          "cycle": stage_cycle, "seq": stage_seq,
           "explat": stage_explat, "gainlat": stage_gainlat, "softhdr": stage_softhdr, "hdrwin": stage_hdrwin,
           "traffic": stage_traffic}
 
@@ -1558,6 +1671,8 @@ def main() -> None:
     ap.add_argument("--traffic", type=float, default=None, help="USB traffic value")
     ap.add_argument("--secs", type=float, default=3.0)
     ap.add_argument("--readmode", type=int, default=None, help="hdr: QHY read mode to select")
+    ap.add_argument("--reexp", action="store_true",
+                    help="hdrpath: grab a second time, sending the exposure again once streaming")
     ap.add_argument("--modes", type=lambda s: [int(v) for v in s.split(",")], default=[0, 1, 2, 0],
                     help="hdr: CONTROL_HDR values to step through")
     ap.add_argument("--ops", default="", help="seq: operations, e.g. e1000,t60,r1.5,t30,r1.5")
