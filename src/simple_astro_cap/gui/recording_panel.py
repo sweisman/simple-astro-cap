@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from simple_astro_cap.gui.reason import ReasonLabel
+
 
 class RecordingPanel(QGroupBox):
     """Recording controls for the sidebar."""
@@ -107,6 +109,8 @@ class RecordingPanel(QGroupBox):
         )
         self.battery_saver_check.setEnabled(False)
         layout.addRow(self.battery_saver_check)
+        self.battery_saver_why = ReasonLabel(layout, span=True)
+        self.battery_saver_why.say("Available while recording")
 
     def _connect_signals(self) -> None:
         self.snap_btn.clicked.connect(self.capture_single_requested.emit)
@@ -143,6 +147,7 @@ class RecordingPanel(QGroupBox):
         self.snap_btn.setEnabled(not recording)
         self.snap_format_combo.setEnabled(not recording)
         self.battery_saver_check.setEnabled(recording)
+        self.battery_saver_why.say("" if recording else "Available while recording")
 
     @property
     def output_dir(self) -> Path:

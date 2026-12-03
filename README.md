@@ -11,6 +11,7 @@ Most astronomy camera applications are designed for full astrophotography setups
 - **Multi-camera support** — QHY, ZWO ASI, Player One, and Touptek cameras via native SDK bindings
 - **Live camera view** with dynamic zoom from fit-to-viewport through 100%, with scroll bars at higher zoom levels; redrawn at most 30 times a second however fast the camera is, so redrawing does not take CPU from capture
 - **Keyboard-centric controls** — field navigation, exposure/gain/zoom adjustment, capture, and recording all driven by keyboard
+- **Greyed controls say why** — a control that cannot be used shows the reason on a small line under it (`Needs 16-bit: choose it above before connecting` under HDR, `Set by the camera in HDR` under Gain, `Not supported by this camera`). Not when the only cause is that no camera is connected or that a recording is running
 - **Smart exposure stepping** — automatic unit switching (µs ±10, ms ±0.25/±1, s ±0.25) with seamless transitions at boundaries; finer 0.25ms steps in the 1–10ms range
 - **Portrait/landscape orientation** — rotates the live view only; recordings and snapshots always keep native sensor orientation (so Bayer metadata stays valid)
 - **PNG/TIFF, SER, and MKV recording** — single-frame snapshots (PNG or TIFF), multi-frame sequences, or lossless video
@@ -179,6 +180,7 @@ JSON at `~/.config/simple-astro-cap/settings.json`. Camera is never persisted �
 - Exposure values always in microseconds internally; display conversion in `util/units.py`
 - Camera backends use ctypes to native SDK shared libraries in `lib/` (fetched by `scripts/fetch-deps.sh`)
 - `scripts/hw_check.py` runs staged checks against a real camera: controls and read modes, frame rates, ROI and binning position (from hot pixels), reconnects, and the real window with each recorder. See its `--help`.
+- `scripts/ui_shot.py --out DIR` saves pictures of the sidebar in a few states on the simulator, offscreen, for checking a layout change without a camera or a screen.
 - `scripts/check_sdk_libs.py` loads each vendor library and lists cameras (no camera needed), for after `fetch-deps.sh`; `scripts/check_udev_rules.py` lints the rules `install-udev-rules.sh` would install, without installing them.
 - Tests: `python -m pytest tests/` (no hardware needed; MKV tests skip without ffmpeg/mkvmerge)
 

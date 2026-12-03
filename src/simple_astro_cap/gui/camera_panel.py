@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from simple_astro_cap.camera.abc import CameraInfo, Param, ParamRange
+from simple_astro_cap.gui.reason import ReasonLabel
 from simple_astro_cap.util.units import ExposureUnit
 
 
@@ -61,6 +62,7 @@ class CameraPanel(QGroupBox):
     def __init__(self, parent: QWidget | None = None):
         super().__init__("Camera", parent)
         self._fields: list[_Field] = []
+        self._why: dict[str, ReasonLabel] = {}  # field name -> the line under it
         self._focus_idx: int = -1
         self._connected = False
         self._build_ui()
@@ -83,6 +85,7 @@ class CameraPanel(QGroupBox):
                 lbl = None
                 layout.addRow("", widget)
             self._fields.append(_Field(name, lbl, widget, pre_connect))
+            self._why[name] = ReasonLabel(layout)
             return lbl
 
         # --- Pre-connect settings ---
@@ -507,6 +510,7 @@ class CameraPanel(QGroupBox):
             self.soft_auto_exposure_check.blockSignals(False)
         self.exposure_spin.setEnabled(not checked and not self.soft_auto_exposure_check.isChecked())
         self.exposure_unit_combo.setEnabled(not checked and not self.soft_auto_exposure_check.isChecked())
+        self._show_reasons()
         self.auto_exposure_toggled.emit(checked)
 
     def _on_soft_auto_exposure_toggled(self, checked: bool) -> None:
@@ -517,10 +521,12 @@ class CameraPanel(QGroupBox):
             self.auto_exposure_check.blockSignals(False)
         self.exposure_spin.setEnabled(not checked and not self.auto_exposure_check.isChecked())
         self.exposure_unit_combo.setEnabled(not checked and not self.auto_exposure_check.isChecked())
+        self._show_reasons()
         self.soft_auto_exposure_toggled.emit(checked)
 
     def _on_auto_gain_toggled(self, checked: bool) -> None:
         self.gain_spin.setEnabled(not checked)
+        self._show_reasons()
         self.auto_gain_toggled.emit(checked)
 
     def _on_hdr_toggled(self, checked: bool) -> None:
@@ -584,6 +590,74 @@ class CameraPanel(QGroupBox):
                 "" if self._auto_exposure_supported else "Not supported by this camera")
             self.auto_gain_check.setToolTip(
                 "" if self._auto_gain_supported else "Not supported by this camera")
+        self._show_reasons()
+
+    # --- Why a control is greyed ---
+
+    def _hdr_blocked_by(self) -> str:
+        """What rules HDR out, apart from no connection and a recording:
+        "bits", "binning", "auto", or "" for nothing."""
+        if self.selected_bit_depth != 16:
+            return "bits"
+        if self._hdr_native and self.bin_combo.currentData() not in (None, 1):
+            return "binning"
+        if self.auto_exposure_check.isChecked() or self.auto_gain_check.isChecked():
+            return "auto"
+        return ""
+
+    def _why_greyed(self) -> dict[str, str]:
+        """Field name -> why its control is greyed, where that needs saying.
+
+        It does not when the only cause is that no camera is connected or
+        that a recording is running: the window shows both already.
+        """
+        why: dict[str, str] = {}
+        blocked = self._hdr_blocked_by()
+        if self._hdr_available and blocked == "bits":
+            why["hdr"] = ("Needs 16-bit: disconnect and choose it above" if self._connected
+                          else "Needs 16-bit: choose it above before connecting")
+        if not self._connected:
+            return why
+        if blocked == "binning":
+            why["hdr"] = "Needs 1x1 binning"
+        elif blocked == "auto":
+            why["hdr"] = "Needs hardware auto-exposure and auto-gain off"
+        why["resolution"] = "Disconnect to change bit depth or resolution"
+
+        hdr_on = self.hdr_check.isChecked()
+        native_on = hdr_on and self._hdr_native
+        locked = "Locked while HDR is on"
+        by_camera = "Set by the camera in HDR"
+        if hdr_on:
+            why["binning"] = locked
+            why["offset"] = by_camera if native_on else locked
+            if not self._hdr_native:
+                why["soft_auto_exposure"] = locked
+        if self.auto_exposure_check.isChecked() or self.soft_auto_exposure_check.isChecked():
+            why["exposure"] = "Set by auto-exposure"
+        if native_on:
+            why["gain"] = by_camera
+        elif self.auto_gain_check.isChecked():
+            why["gain"] = "Set by auto-gain"
+        for name, supported in (("auto_exposure", self._auto_exposure_supported),
+                                ("auto_gain", self._auto_gain_supported)):
+            if not supported:
+                why[name] = "Not supported by this camera"
+            elif hdr_on:
+                why[name] = locked
+        return why
+
+    def _show_reasons(self) -> None:
+        """Put each reason under its control, while that control is shown and greyed."""
+        why = self._why_greyed()
+        for f in self._fields:
+            control = self.exposure_spin if f.name == "exposure" else f.widget
+            greyed = not f.widget.isHidden() and not control.isEnabled()
+            self._why[f.name].say(why.get(f.name, "") if greyed else "")
+
+    def reason(self, name: str) -> str:
+        """The reason shown under the named field's control ("" for none)."""
+        return self._why[name].text()
 
     def _on_connect_btn(self) -> None:
         if self.connect_btn.text() == "Connect":
@@ -705,19 +779,16 @@ class CameraPanel(QGroupBox):
     def _update_hdr_enabled(self) -> None:
         """HDR needs 16-bit, no hardware auto-exposure/gain, not recording; the
         sensor mode also needs 1x1 binning."""
-        is_16 = self.selected_bit_depth == 16
-        unbinned = not self._hdr_native or self.bin_combo.currentData() in (None, 1)
-        no_auto = not (self.auto_exposure_check.isChecked() or self.auto_gain_check.isChecked())
+        blocked = self._hdr_blocked_by()
         self.hdr_check.setEnabled(
-            self._hdr_available and self._connected and is_16 and unbinned
-            and no_auto and not self._recording
+            self._hdr_available and self._connected and not blocked and not self._recording
         )
         self.star_gain_spin.setEnabled(self._connected and self.hdr_is_software)
-        if not is_16:
+        if blocked == "bits":
             self.hdr_check.setToolTip("Requires 16-bit mode (select before connecting)")
-        elif not unbinned:
+        elif blocked == "binning":
             self.hdr_check.setToolTip("Requires 1x1 binning")
-        elif not no_auto:
+        elif blocked == "auto":
             self.hdr_check.setToolTip("Turn off hardware auto-exposure/auto-gain first")
         elif self._hdr_native:
             self.hdr_check.setToolTip(
@@ -729,6 +800,7 @@ class CameraPanel(QGroupBox):
                 "Alternates between Gain and Star gain and merges the two frames: "
                 "applies to live view, recordings and snaps"
             )
+        self._show_reasons()
 
     def set_connected(self, connected: bool) -> None:
         self._connected = connected
