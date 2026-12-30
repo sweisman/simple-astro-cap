@@ -50,6 +50,7 @@ class SoftwareAutoExposure(FrameConsumer):
         self._camera = camera
         self._last_eval: float = 0.0
         self._stride = 8  # sample every 8th pixel in each dimension
+        self.status = "Waiting for a frame"  # read by the GUI's auto-value timer
 
     def on_frame(self, frame: Frame) -> None:
         now = time.monotonic()
@@ -63,9 +64,11 @@ class SoftwareAutoExposure(FrameConsumer):
 
         max_val = 65535.0 if frame.bit_depth > 8 else 255.0
         target = _TARGET_FRACTION * max_val
+        brightness = f"{measured / max_val:.1%} (target {_TARGET_FRACTION:.0%})"
 
         # Dead zone check
         if target > 0 and abs(measured - target) / target <= _DEAD_ZONE:
+            self.status = f"Holding at {brightness}"
             return
 
         # Avoid division by zero
@@ -89,5 +92,12 @@ class SoftwareAutoExposure(FrameConsumer):
 
             if new_us != current_us:
                 self._camera.set_exposure(new_us)
+            if new_us == MAX_EXPOSURE_US and adjustment > 1:
+                self.status = f"{MAX_EXPOSURE_US / 1e6:g} s limit · {brightness}"
+            elif new_us == current_us:
+                self.status = f"Camera limit · {brightness}"
+            else:
+                self.status = f"Adjusting · {brightness}"
         except Exception:
+            self.status = "Exposure update failed. Retrying…"
             log.debug("Software auto-exposure: step failed", exc_info=True)

@@ -371,13 +371,16 @@ class QhyCamera(CameraBase):
         return self._get_ctrl(ControlId.GAIN)
 
     # --- Auto-exposure ---
-    # QHY SDK has a single auto-exposure system (control ID 88 / 0x58) that
-    # manages both exposure and gain together. There is no separate auto-gain.
-    # SetQHYCCDParam(h, 88, value): 0=off, 1=on (method 0), 2+ = other methods
-    # GetQHYCCDParam(h, 88): returns auto-exposure status
+    # QHY SDK manual §50: 8-bit only. CONTROL_AUTOEXPOSURE selects
+    # 0 off, 1 gain, 2 exposure, 3 both. The UI links the two checkboxes.
 
     def supports_auto_exposure(self) -> bool:
         self._require_connected()
+        # The QHY5III585M advertises 88 and echoes all three modes, but
+        # rejects 89-92. Neither gain nor exposure moved on dark frames,
+        # even at 8 bits with the target set via SetAutoEXPmessureValue.
+        if self._bit_depth != 8 or self.get_info().model.upper() == "QHY5III585M":
+            return False
         sdk = self._get_sdk()
         return sdk.is_control_available(self._handle, ControlId.CAM_AUTOEXPOSURE)
 
@@ -390,9 +393,11 @@ class QhyCamera(CameraBase):
 
     def set_auto_exposure(self, enabled: bool) -> None:
         self._require_connected()
+        if enabled and not self.supports_auto_exposure():
+            raise NotImplementedError("QHY automatic exposure and gain unavailable in this mode")
         sdk = self._get_sdk()
         sdk.set_param(self._handle, ControlId.CAM_AUTOEXPOSURE,
-                      1.0 if enabled else 0.0)
+                      3.0 if enabled else 0.0)
         log.info("Auto-exposure %s", "enabled" if enabled else "disabled")
 
     def set_auto_gain(self, enabled: bool) -> None:

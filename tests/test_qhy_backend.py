@@ -156,6 +156,33 @@ def test_a_parameter_the_sdk_cannot_read_is_an_error_not_a_value():
     assert sdk.get_param(object(), ControlId.EXPOSURE) == 20000.0
 
 
+@pytest.mark.parametrize("bits", [8, 16])
+def test_585m_does_not_offer_the_sdks_inert_auto_controls(sdk, bits):
+    cam = QhyCamera()
+    cam.set_connect_bit_depth(bits)
+    cam.connect(CAMERA)
+    assert not cam.supports_auto_exposure()
+    assert not cam.supports_auto_gain()
+    with pytest.raises(NotImplementedError):
+        cam.set_auto_exposure(True)
+    with pytest.raises(NotImplementedError):
+        cam.set_auto_gain(True)
+
+
+def test_other_qhy_hardware_auto_is_8_bit_only_and_uses_the_combined_mode(sdk):
+    cam = QhyCamera()
+    cam.connect("QHY-other")
+    assert cam.supports_auto_exposure() and cam.supports_auto_gain()
+    cam.set_auto_exposure(True)
+    assert sdk.set_param.call_args.args[1:] == (ControlId.CAM_AUTOEXPOSURE, 3.0)
+    cam.set_auto_gain(False)
+    assert sdk.set_param.call_args.args[1:] == (ControlId.CAM_AUTOEXPOSURE, 0.0)
+    cam.disconnect()
+    cam.set_connect_bit_depth(16)
+    cam.connect("QHY-other")
+    assert not cam.supports_auto_exposure() and not cam.supports_auto_gain()
+
+
 def test_auto_exposure_reads_as_off_when_the_sdk_cannot_say(sdk):
     cam = QhyCamera()
     cam.connect(CAMERA)

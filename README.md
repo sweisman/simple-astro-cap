@@ -27,7 +27,7 @@ Most astronomy camera applications are designed for full astrophotography setups
 - **USB traffic control** — the camera's own rate control, shown once connected under the camera's name for it, with its range: `USB traffic` on a QHY (0 is fastest), `USB bandwidth` on ZWO ASI and Player One (percent, 100 is fastest). The tooltip says which way is faster. Raise the QHY's (or lower the others') when the picture runs behind or frames are lost. Remembered per camera model, since one camera's value means something else on another, and put back on connect; a model never adjusted keeps the value its backend connects with (QHY 0, ASI 100, Player One 40). Can be changed while recording (logged in the session `.txt`, which also records `usb_traffic`)
 - **Sensor temperature** — live readout in the status bar (when supported by camera)
 - **Hardware auto-exposure/gain** — enabled when the camera supports it; greyed out otherwise
-- **Software auto-exposure** — always available; adjusts exposure based on frame brightness with proportional control, by at most one stop per step and never beyond 2 s; mutually exclusive with hardware auto
+- **Software auto-exposure** — aims for a median of 40% of full scale in the original frame. At 38–42% it holds the exposure steady. The line under Exposure shows the measured brightness and whether the controller is adjusting, holding or at a limit. It changes exposure by at most one stop per step, up to 2 s, and leaves gain alone. Available in 8-bit and 16-bit, including sensor HDR. Software HDR requires a fixed exposure.
 - **HDR (software)** — for cameras without a sensor HDR mode (the ASI678MM; a QHY IMX585 body whose FPGA firmware is older than 24.12.5). Checkbox `HDR (software)`, enabled when connected in 16-bit mode with hardware auto-exposure/gain off. The exposure stays fixed and the camera's gain alternates between **Gain** (set for the bright object, e.g. the planet) and **Star gain** (set for the faint ones). Each pair of frames is merged into one linear 16-bit frame in Gain's units: the star-gain frame where it is below 70% of full scale, the Gain frame above 85%, blended in between. Applies to view, recordings and snaps
   - The ratio between the two gains is measured from the frames, so the picture needs something between the two brightness ranges (the glow around a planet does it). Until it is measured, frames go out at Gain alone and the status bar says so
   - Which gain a frame was taken at is read from the frame itself, not counted: cameras apply a gain change a varying number of frames late (see the QHY notes)
@@ -36,6 +36,7 @@ Most astronomy camera applications are designed for full astrophotography setups
   - Status bar: `HDR x<ratio>`. Session `.txt`: `hdr: software`, `hdr_star_gain`, `hdr_gain_ratio`, `hdr_frames_merged: N of M`. Snapshot metadata: `Hdr`, `HdrStarGain`
   - Sequencing checked on a QHY5III585M with the cap on (`python scripts/hw_check.py softhdr` and `hdrwin`); the merge is checked in the tests and the simulator (`python run.py --sim-no-hdr`), **not yet on a lit scene**
 - **HDR (sensor)** — used instead of software HDR whenever the camera has it: QHY IMX585 bodies (QHY5III585, MiniCam8) with FPGA firmware 24.12.5 or later, which adds the "Linearity HDR" read mode (see the QHY notes below). Checkbox `HDR`, enabled when connected in 16-bit mode with 1x1 binning and hardware auto-exposure/gain off; while it is on, binning, gain, offset and the hardware auto controls are locked (the camera sets gain and offset itself). The read mode can only be chosen when the camera is initialised, so ticking or unticking the checkbox reconnects the camera (about 4 seconds); exposure and region are kept. Applies to view, recordings and snaps; shown as an `HDR` badge in the status bar, `hdr: hardware` in the session `.txt`, and `Hdr=hardware` in snapshot metadata. About 5 fps at full frame on a QHY5III585M. Checked on that camera (FPGA 24-12-6) with `python scripts/hw_check.py hdr`, `hdrpath` and `hdrnative`. Intended for planet-plus-stars fields (e.g. Mars parallax plate solving)
+- **Stretch HDR preview** — on by default under **Display** while either HDR mode is active. The preview automatically lifts shadows while keeping detail in bright objects. Brightness and contrast apply after the stretch. Uncheck it to judge exposure on the linear scale without reconnecting. The histogram, snapshots and recordings always use the original pixels. To see the same faint detail in a saved file, use a stretch in your viewer.
 - **Brightness/contrast controls** — display-only adjustments (keyboard B/C to focus, left/right to adjust)
 - **Histogram** — toggleable live histogram in sidebar
 - **Battery saver mode** — throttles display to 1 fps during recording to reduce CPU/GPU load on small field devices; checkbox enabled only while recording, state persisted
@@ -89,7 +90,7 @@ python run.py --sim
 | `Left` / `Right` | Decrease / increase focused value |
 | `Space` | Snapshot the next frame acquired after the keypress (PNG/TIFF); not while recording |
 | `R` | Start / stop recording |
-| `Ctrl+X` | Toggle auto-exposure |
+| `Ctrl+X` | Toggle hardware auto-exposure if available, otherwise software auto-exposure |
 | `Ctrl+G` | Toggle auto-gain |
 | `Ctrl+Q` | Quit |
 
@@ -145,6 +146,7 @@ src/simple_astro_cap/
 │   ├── main_window.py      # MainWindow (orchestrates everything)
 │   ├── display_bridge.py   # Worker thread -> Qt signal bridge
 │   ├── live_view.py        # LiveViewWidget (QScrollArea + dynamic zoom)
+│   ├── hdr_stretch.py      # Display curve for 16-bit HDR previews
 │   ├── camera_panel.py     # Camera settings sidebar + keyboard navigation
 │   ├── recording_panel.py  # Recording settings sidebar
 │   ├── histogram.py        # Live histogram widget
@@ -201,8 +203,9 @@ The QHY SDK has several quirks that required workarounds:
 - **USB state corruption**: Opening and then closing a camera handle corrupts the SDK's internal USB state. All subsequent calls fail until the camera is physically re-plugged. The app works around this by keeping the handle open after the initial probe (`pre_open`) and reusing it on `connect()`.
 - **Init sequence**: `InitResource` -> `Scan` -> `GetId` -> `Open` -> `SetStreamMode(LIVE)` -> `InitQHYCCD` -> `SetBitsMode` -> `SetBinMode` -> `SetResolution` -> `SetParams` -> `BeginLive`. Deviating from this order causes failures.
 - **Default parameters required**: The camera won't produce frames until exposure, gain, and USB traffic are explicitly set after `InitQHYCCD`.
-- **SetQHYCCDReadMode**: Not called — AstroDMx doesn't call it and the camera works without it.
-- **Auto-exposure**: Control ID 88 (0x58) via `SetQHYCCDParam` enables the SDK's internal 3A auto-exposure system, which manages both exposure and gain together. `QHYCCD_SetAutoEXPmessureValue` sets the target brightness. These signatures were reverse-engineered from the shared library as they're undocumented.
+- **SetQHYCCDReadMode** is called before `InitQHYCCD` on cameras offering an HDR read mode. The backend selects that mode for native HDR and mode 0 for normal capture.
+- **Auto-exposure and auto-gain** are greyed out on the QHY5III585M. The Linux SDK advertised control 88 and echoed the selected mode, but neither exposure nor gain changed in a dark scene in 8-bit or 16-bit. Controls 89–92 rejected writes. Setting a target of 102 through `QHYCCD_SetAutoEXPmessureValue` succeeded but still produced no adjustment. Use **Auto-exposure (software)** and set gain manually. At gain 200 on the test scene it moved from 12.5 ms to about 93 ms in both bit depths.
+  - [QHY SDK manual, section 50](https://www.qhyccd.com/file/repository/latestSoftAndDirver/Demo/QHYCCD%20SDK%20API%20MENU_EN.pdf#page=98) documents the SDK auto modes for 8-bit capture only. On other QHY models that offer control 88 in 8-bit mode, the app requests mode 3 for the linked exposure and gain controls. Mode 1 adjusts gain alone.
 - **USB traffic**: Set to 0 (fastest) at connect, then to the value saved for the camera model, if any; the SDK gives its range as 0–60. Measured on a QHY5III585M at full frame, 8-bit: 0 gives 41 fps, 10 gives 15, 30 gives 6, 60 gives 3.5. It can be changed safely while live view runs. Changing it between two live sessions made the SDK return stale and all-zero frames and, twice, corrupt its heap, so the backend holds a change made with the stream stopped until the stream has started (`python scripts/hw_check.py traffic` checks this through the real window across reconnects).
   - At 0 the camera can outrun a busy computer. With the CPU loaded, 1920x1080 16-bit came in at 23–45 fps and everything, live view included, ran up to 2 s (7–65 frames) behind. At 10 it delivered 28 fps with no backlog.
 - **Gain changes while streaming** (QHY5III585M, 1920x1080, 16-bit): a new gain shows in the frames 1–3 frames after `SetQHYCCDParam` returns (it varies from one change to the next), with exactly one frame in between at neither gain (the same across the whole frame). With the backlog above it arrives dozens of frames late. Software HDR therefore recognises each gain from the frames.
@@ -213,7 +216,7 @@ The QHY SDK has several quirks that required workarounds:
   - `CONTROL_HDR` is tri-state, not boolean. The header says `0` as-is output, `1` splice using the loaded k/b, `2` calculate k/b once. What a QHY5III585M (FPGA 24-12-6) did in the Linearity HDR read mode with a lit scene: `1` merges and re-fits k/b about twice a second (k near 16.5, b near -6200; 17.8 and -7150 until there is light to fit); `0` also merges, with k/b frozen; `2` returns the low-gain channel alone and stays there. The merged frame has single-count steps up to 3500 and steps of about k above. The backend writes `1`.
   - Gain and offset are driven by the camera in HDR mode and any values set in software have no effect, so the UI greys them out.
   - **A read mode is required.** `IsQHYCCDControlAvailable(CONTROL_HDR)` is true and `SetQHYCCDParam` reports success in any read mode, but `QHY5III585::SetHDRStatus` returns without doing anything unless the camera is in read mode 1, "Linearity HDR". The SDK offers that mode only when the camera's FPGA firmware is 24.12.5 or later; a QHY5III585M listed only "Full Resolution" with FPGA 23.11.11 and both modes with 24-12-6. Read modes are chosen with `SetQHYCCDReadMode` before `InitQHYCCD`, so the backend takes HDR as a connect-time setting (`set_connect_hdr`) and the window reconnects to change it. A camera without the mode is offered software HDR. QHY do not publish the FPGA update for the QHY5III585M; their support sent it on request. `python scripts/hw_check.py info` prints the FPGA version and the read modes.
-  - Not yet confirmed on hardware.
+  - Checked a full-resolution hardware HDR recording on the QHY5III585M at 100 ms. All four 3856×2180 16-bit frames read back from SER matched the camera frames pixel for pixel.
 
 ## ZWO ASI SDK notes
 

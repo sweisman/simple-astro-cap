@@ -65,6 +65,7 @@ class CameraPanel(QGroupBox):
         self._why: dict[str, ReasonLabel] = {}  # field name -> the line under it
         self._focus_idx: int = -1
         self._connected = False
+        self._soft_auto_status = ""
         self._build_ui()
         self._connect_signals()
 
@@ -419,7 +420,7 @@ class CameraPanel(QGroupBox):
                 return
             self.exposure_spin.setValue(new_val)
 
-    def _set_exposure_unit(self, unit: ExposureUnit, display_val: float) -> None:
+    def _set_exposure_unit(self, unit: ExposureUnit, display_val: float, *, emit: bool = True) -> None:
         """Switch exposure unit and set value, suppressing double-fire."""
         self.exposure_spin.blockSignals(True)
         self.exposure_unit_combo.blockSignals(True)
@@ -436,9 +437,8 @@ class CameraPanel(QGroupBox):
         self.exposure_spin.blockSignals(False)
         self.exposure_unit_combo.blockSignals(False)
 
-        # Emit the change
-        us = unit.to_us(display_val)
-        self.exposure_changed.emit(us)
+        if emit:
+            self.exposure_changed.emit(unit.to_us(display_val))
 
     def format_exposure_spin(self, unit: ExposureUnit) -> None:
         """Decimals and range for a unit. The range reaches 0 at the bottom
@@ -515,10 +515,9 @@ class CameraPanel(QGroupBox):
 
     def _on_soft_auto_exposure_toggled(self, checked: bool) -> None:
         if checked:
-            # Mutual exclusion: disable hardware auto
-            self.auto_exposure_check.blockSignals(True)
+            # Let the hardware toggle reach the camera before the software
+            # controller starts issuing manual exposure commands.
             self.auto_exposure_check.setChecked(False)
-            self.auto_exposure_check.blockSignals(False)
         self.exposure_spin.setEnabled(not checked and not self.auto_exposure_check.isChecked())
         self.exposure_unit_combo.setEnabled(not checked and not self.auto_exposure_check.isChecked())
         self._show_reasons()
@@ -635,6 +634,8 @@ class CameraPanel(QGroupBox):
                 why["soft_auto_exposure"] = locked
         if self.auto_exposure_check.isChecked() or self.soft_auto_exposure_check.isChecked():
             why["exposure"] = "Set by auto-exposure"
+            if self.soft_auto_exposure_check.isChecked() and self._soft_auto_status:
+                why["exposure"] += "\n" + self._soft_auto_status
         if native_on:
             why["gain"] = by_camera
         elif self.auto_gain_check.isChecked():
@@ -793,12 +794,14 @@ class CameraPanel(QGroupBox):
         elif self._hdr_native:
             self.hdr_check.setToolTip(
                 "Sensor dual-gain HDR: applies to live view, recordings and snaps. "
-                "Some cameras reconnect to change it (a second or two)."
+                "Some cameras reconnect to change it. "
+                "Use Stretch HDR preview under Display to adjust the live view only."
             )
         else:
             self.hdr_check.setToolTip(
                 "Alternates between Gain and Star gain and merges the two frames: "
-                "applies to live view, recordings and snaps"
+                "applies to live view, recordings and snaps. "
+                "Use Stretch HDR preview under Display to adjust the live view only."
             )
         self._show_reasons()
 
@@ -930,14 +933,19 @@ class CameraPanel(QGroupBox):
         return unit.to_us(self.exposure_spin.value())
 
     def display_exposure_us(self, us: float) -> None:
-        """Update the displayed exposure value without emitting signals."""
-        unit: ExposureUnit = self.exposure_unit_combo.currentData()
-        if unit is None:
-            return
-        display_val = unit.from_us(us)
-        self.exposure_spin.blockSignals(True)
-        self.exposure_spin.setValue(display_val)
-        self.exposure_spin.blockSignals(False)
+        """Follow auto-exposure across unit boundaries without writing back."""
+        if us >= 1_000_000:
+            unit = ExposureUnit.SECONDS
+        elif us >= 1000:
+            unit = ExposureUnit.MILLISECONDS
+        else:
+            unit = ExposureUnit.MICROSECONDS
+        self._set_exposure_unit(unit, unit.from_us(us), emit=False)
+
+    def display_soft_auto_status(self, text: str) -> None:
+        if self._soft_auto_status != text:
+            self._soft_auto_status = text
+            self._show_reasons()
 
     def display_gain(self, value: float) -> None:
         """Update the displayed gain value without emitting signals."""

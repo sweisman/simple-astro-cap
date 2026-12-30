@@ -38,6 +38,7 @@ from simple_astro_cap.camera.multi import CameraBusyError
 from simple_astro_cap.gui import shortcuts as sc
 from simple_astro_cap.gui.camera_panel import CameraPanel
 from simple_astro_cap.gui.display_bridge import DisplayBridge
+from simple_astro_cap.gui.hdr_stretch import HdrStretch
 from simple_astro_cap.gui.histogram import HistogramWidget
 from simple_astro_cap.gui.live_view import LiveViewWidget, compute_zoom_steps
 from simple_astro_cap.gui.recording_panel import RecordingPanel
@@ -88,6 +89,7 @@ class MainWindow(QMainWindow):
         self._display_focus: str | None = None  # "brightness" or "contrast"
         self._histogram_counter = 0
         self._histogram_interval = 4  # update histogram every Nth frame
+        self._hdr_stretch: HdrStretch | None = None
         self._snap_pending = False  # Space pressed; waiting for the next frame
         self._rec_baseline: dict[str, int] = {}  # loss counters at recording start
         self._rec_events: list[str] = []  # parameter changes made while recording
@@ -202,8 +204,16 @@ class MainWindow(QMainWindow):
         display_form.addRow(bc_widget)
         display_form.addRow(self._display_reset_btn)
 
+        self._hdr_stretch_check = QCheckBox("Stretch HDR preview")
+        self._hdr_stretch_check.setChecked(True)
+        self._hdr_stretch_check.setToolTip(
+            "Show shadow and highlight detail in live view. Uncheck for a linear preview. "
+            "The histogram, snapshots and recordings always use the original pixels.")
+        self._hdr_stretch_check.hide()
+        display_form.addRow(self._hdr_stretch_check)
+
         self._histogram_check = QCheckBox("Show histogram")
-        self._histogram_check.setToolTip("Live brightness histogram")
+        self._histogram_check.setToolTip("Frame brightness before display adjustments")
         display_form.addRow(self._histogram_check)
         self._histogram = HistogramWidget()
         self._histogram.setVisible(False)
@@ -570,6 +580,7 @@ class MainWindow(QMainWindow):
             # Usually the device is already gone; the window must still reset.
             log.error("Camera disconnect failed: %s", e)
         self._camera_panel.set_connected(False)
+        self._set_hdr_preview(False)
         self._recording_panel.setEnabled(False)
         self._lens_group.setEnabled(False)
         self._display_group.setEnabled(False)
@@ -579,6 +590,10 @@ class MainWindow(QMainWindow):
         self._status_temp.setText("")
 
     # --- Display ---
+
+    def _set_hdr_preview(self, enabled: bool) -> None:
+        self._hdr_stretch_check.setVisible(enabled)
+        self._hdr_stretch = HdrStretch() if enabled else None
 
     def _set_display_focus(self, name: str) -> None:
         """Focus a display control (brightness or contrast)."""
@@ -694,16 +709,21 @@ class MainWindow(QMainWindow):
             # Display-only: recordings and snaps keep native sensor
             # orientation so the Bayer pattern tag stays valid.
             display_data = np.rot90(display_data)
-        display_data = np.ascontiguousarray(display_data)
-
-        # Apply brightness/contrast on (potentially smaller) data
-        display_data = self._apply_display_adjustments(display_data)
+        display_bits = frame.bit_depth
+        if self._hdr_stretch is not None and self._hdr_stretch_check.isChecked():
+            # Apply the manual controls after stretching. Only look up pixels
+            # we actually draw, leaving the shared capture frame untouched.
+            shades = self._hdr_stretch.lookup(frame.data)
+            display_data = self._apply_display_adjustments(shades)[display_data]
+            display_bits = 8
+        else:
+            display_data = self._apply_display_adjustments(np.ascontiguousarray(display_data))
         dh, dw = display_data.shape
         display_frame = Frame(
             data=display_data,
             width=dw,
             height=dh,
-            bit_depth=frame.bit_depth,
+            bit_depth=display_bits,
             capture_mono_ns=frame.capture_mono_ns,
             capture_utc_ns=frame.capture_utc_ns,
             sequence=frame.sequence,
@@ -893,13 +913,12 @@ class MainWindow(QMainWindow):
         if not self._camera.is_connected() or not self._harness:
             return
         if enabled:
-            # Disable hardware auto if it was on
-            if self._camera_panel.auto_exposure_check.isChecked():
-                self._camera_panel.auto_exposure_check.setChecked(False)
             self._soft_auto = SoftwareAutoExposure(self._camera)
             self._harness.add_consumer(self._soft_auto)
             log.info("Software auto-exposure enabled")
         else:
+            # The camera can be one step ahead of the 500 ms display poll.
+            self._poll_auto_values()
             self._remove_soft_auto()
         self._update_auto_poll_timer()
 
@@ -909,6 +928,7 @@ class MainWindow(QMainWindow):
             if self._harness:
                 self._harness.remove_consumer(self._soft_auto)
             self._soft_auto = None
+            self._camera_panel.display_soft_auto_status("")
             log.info("Software auto-exposure disabled")
 
     def _on_auto_gain_toggled(self, enabled: bool) -> None:
@@ -943,6 +963,8 @@ class MainWindow(QMainWindow):
         """Read current exposure/gain from camera and update display."""
         if not self._camera.is_connected():
             return
+        if self._soft_auto is not None:
+            self._camera_panel.display_soft_auto_status(self._soft_auto.status)
         try:
             if (self._camera_panel.auto_exposure_check.isChecked()
                     or self._soft_auto is not None):
@@ -971,6 +993,7 @@ class MainWindow(QMainWindow):
             log.info("Software HDR on: gains %.0f and %.0f",
                      panel.gain_spin.value(), panel.star_gain_spin.value())
         self._settings.hdr = enabled
+        self._set_hdr_preview(enabled)
         self._status_hdr.setText(self._soft_hdr.status().text if self._soft_hdr else "")
 
     def _close_soft_hdr(self) -> None:
@@ -1012,6 +1035,7 @@ class MainWindow(QMainWindow):
             self._camera_panel.hdr_check.blockSignals(False)
         if was_running:
             self._restart_live()
+        self._set_hdr_preview(enabled)
         self._status_hdr.setText("HDR" if enabled else "")
 
     def _reconnect_for_hdr(self, enabled: bool) -> None:
@@ -1496,28 +1520,7 @@ class MainWindow(QMainWindow):
 
     def _apply_settings(self, s: AppSettings) -> None:
         """Apply saved settings to UI widgets (before any camera connection)."""
-        from simple_astro_cap.util.units import ExposureUnit
-
-        # Exposure: pick best unit for the saved value
-        us = s.exposure_us
-        if us >= 1_000_000:
-            unit = ExposureUnit.SECONDS
-        elif us >= 1000:
-            unit = ExposureUnit.MILLISECONDS
-        else:
-            unit = ExposureUnit.MICROSECONDS
-
-        self._camera_panel.exposure_spin.blockSignals(True)
-        self._camera_panel.exposure_unit_combo.blockSignals(True)
-        for i in range(self._camera_panel.exposure_unit_combo.count()):
-            if self._camera_panel.exposure_unit_combo.itemData(i) == unit:
-                self._camera_panel.exposure_unit_combo.setCurrentIndex(i)
-                break
-        # Decimals/range first, or 2.5 ms is rounded to 3 ms on the way in.
-        self._camera_panel.format_exposure_spin(unit)
-        self._camera_panel.exposure_spin.setValue(unit.from_us(us))
-        self._camera_panel.exposure_spin.blockSignals(False)
-        self._camera_panel.exposure_unit_combo.blockSignals(False)
+        self._camera_panel.display_exposure_us(s.exposure_us)
 
         self._camera_panel.gain_spin.blockSignals(True)
         self._camera_panel.gain_spin.setValue(s.gain)
