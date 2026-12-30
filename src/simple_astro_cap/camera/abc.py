@@ -66,6 +66,16 @@ class ParamRange:
     step: float
 
 
+@dataclass(frozen=True)
+class SoftwareHdrInfo:
+    """Settings used for one output. The star stamp and ratio exist only for a merge."""
+    planet_gain: float
+    star_gain: float
+    gain_ratio: float | None
+    star_utc_ns: int | None
+    exposure_us: float | None
+
+
 @dataclass
 class Frame:
     """One acquired frame.
@@ -84,6 +94,8 @@ class Frame:
     capture_utc_ns: int   # time.time_ns() (Unix epoch, UTC) — use for provenance
     sequence: int         # host-side count of frames received from the SDK
     sdk_frame_id: int | None = None  # SDK's own frame counter, if it exposes one
+    hardware_hdr: bool = False
+    software_hdr: SoftwareHdrInfo | None = None
 
 
 def stamp_now() -> tuple[int, int]:

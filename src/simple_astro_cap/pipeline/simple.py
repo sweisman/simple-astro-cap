@@ -73,7 +73,8 @@ class SimpleHarness(FrameProducer):
         HDR is the one user: it takes several camera frames per frame it
         makes. None removes it.
         """
-        self._stage = stage
+        with self._lock:
+            self._stage = stage
 
     @property
     def camera(self) -> CameraBase:
@@ -236,6 +237,8 @@ class SimpleHarness(FrameProducer):
                     if frame is None:
                         continue
                 with self._lock:
+                    if stage is not self._stage:
+                        continue  # this frame belongs to the previous mode
                     inline = list(self._inline)
                     queued = tuple(self._queued)
                 for consumer in inline:

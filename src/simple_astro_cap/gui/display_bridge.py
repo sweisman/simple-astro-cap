@@ -33,15 +33,18 @@ class DisplayBridge(QObject):
         self._lock = threading.Lock()
         self._latest: Frame | None = None
         self._pending = False
-        self._snapshot_armed = False
+        self._snapshot_from_ns: int | None = None
 
     def on_frame(self, frame: Frame) -> None:
         with self._lock:
             self._latest = frame
             notify = not self._pending
             self._pending = True
-            snap = self._snapshot_armed
-            self._snapshot_armed = False
+            # A pair delivered now can have begun before the keypress.
+            snap = (self._snapshot_from_ns is not None
+                    and frame.capture_mono_ns >= self._snapshot_from_ns)
+            if snap:
+                self._snapshot_from_ns = None
         if snap:
             self.snapshot_ready.emit(frame)
         if notify:
@@ -54,10 +57,10 @@ class DisplayBridge(QObject):
             self._pending = False
         return frame
 
-    def request_snapshot(self) -> None:
+    def request_snapshot(self, capture_from_ns: int = 0) -> None:
         with self._lock:
-            self._snapshot_armed = True
+            self._snapshot_from_ns = capture_from_ns
 
     def cancel_snapshot(self) -> None:
         with self._lock:
-            self._snapshot_armed = False
+            self._snapshot_from_ns = None

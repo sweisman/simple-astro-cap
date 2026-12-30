@@ -146,4 +146,12 @@ class LiveViewWidget(QScrollArea):
         h, w = data.shape
         data = np.ascontiguousarray(data)
         qimg = QImage(data.data, w, h, w, QImage.Format.Format_Grayscale8)
-        self._image_widget.set_pixmap(QPixmap.fromImage(qimg.copy()))
+        vp = self.viewport().size()
+        if (self._scale is None and not vp.isEmpty()
+                and (w > vp.width() or h > vp.height())):
+            # Filter at one byte per pixel before expanding to a full pixmap.
+            qimg = qimg.scaled(vp, Qt.AspectRatioMode.KeepAspectRatio,
+                               Qt.TransformationMode.SmoothTransformation)
+        else:
+            qimg = qimg.copy()
+        self._image_widget.set_pixmap(QPixmap.fromImage(qimg))

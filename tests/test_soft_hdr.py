@@ -256,6 +256,98 @@ def test_eight_bit_frames_are_left_alone():
     assert sensor.calls == []
 
 
+# --- gain transitions and fallback ---
+
+def test_slow_gain_switch_does_not_leak_transition_and_star_frames_to_ser(tmp_path):
+    from simple_astro_cap.recording.ser_recorder import SerRecorder
+
+    sensor = Sensor(period_ms=2000, lag=3)
+    hdr = SoftHdr(sensor, PLANET, STAR)
+    recorder = SerRecorder()
+    path = tmp_path / "lag.ser"
+    recorder.start(path, width=160, height=120, bit_depth=16, max_frames=6)
+    gains = []
+    try:
+        for _ in range(240):
+            raw = sensor.frame()
+            frame = hdr.process(raw)
+            if frame is not None:
+                gains.append(sensor.truth[round(frame.capture_mono_ns / 2e9)])
+                recorder.on_frame(frame)
+                if not recorder.is_recording():
+                    break
+    finally:
+        recorder.stop()
+    assert recorder.frames_written() == 6
+    pixels = np.fromfile(path, offset=178, count=6 * 160 * 120,
+                         dtype="<u2").reshape(6, 120, 160)
+    assert gains == [PLANET] * 6
+    assert hdr.status().merged == 6
+    assert np.all(pixels[:, 60, 80] < 65535)
+
+
+def test_reversed_gains_keep_the_planet_frame_and_report_the_problem():
+    sensor = Sensor(gain=50)
+    hdr = SoftHdr(sensor, 50, 40)
+    output = run(hdr, sensor, 200)
+    assert output and not hdr.status().merged and hdr.status().gain_ratio is None
+    assert "Star gain" in hdr.status().text
+    assert all(value == 50 for value in sensor.calls)
+
+
+def test_gain_backlog_longer_than_five_seconds():
+    sensor = Sensor(lag=52, period_ms=100)
+    hdr = SoftHdr(sensor, PLANET, STAR)
+    output = run(hdr, sensor, 1100)
+    assert hdr.status().merged >= 3
+    assert_pairs_are_clean(sensor, output)
+
+
+@pytest.mark.parametrize("lag,restore_lag", [(3, 3), (52, 52), (2, 52)])
+def test_disabling_hdr_waits_for_low_gain_before_the_next_snapshot(lag, restore_lag):
+    sensor = Sensor(lag=lag, period_ms=50)
+    hdr = SoftHdr(sensor, PLANET, STAR)
+    for _ in range(1200):
+        raw = sensor.frame()
+        hdr.process(raw)
+        if hdr.status().merged and sensor.truth[raw.sequence] == STAR and sensor.commanded == STAR:
+            break
+    assert sensor.commanded == STAR
+    sensor._lag = restore_lag  # the backlog can grow even after a successful fit
+    settling = hdr.close()
+    accepted = []
+    for _ in range(2 * restore_lag + 25):
+        raw = sensor.frame()
+        if settling.process(raw) is not None:
+            accepted.append(sensor.truth[raw.sequence])
+    assert accepted and set(accepted) == {PLANET}
+
+
+def test_gain_fit_rejects_inconsistent_bins_and_clipped_low_channel():
+    high = np.repeat(np.arange(1, 11, dtype=np.uint16) * 4000, 100).reshape(20, 50)
+    low = high // 4
+    low[10:] += 3000
+    assert fit_gain_ratio(low, high, high) is None
+    low = high // 4
+    low[4:] = 65535
+    assert fit_gain_ratio(low, high, high) is None
+
+
+def test_disable_while_first_star_command_is_still_in_flight():
+    sensor = Sensor(lag=52, period_ms=50)
+    hdr = SoftHdr(sensor, PLANET, STAR)
+    run(hdr, sensor, 25)  # star gain requested, before the first change arrives
+    assert sensor.commanded == STAR
+    recovery = hdr.close()
+    accepted = []
+    for _ in range(100):
+        raw = sensor.frame()
+        if recovery.process(raw) is not None:
+            accepted.append(sensor.truth[raw.sequence])
+    assert accepted and set(accepted) == {PLANET}
+    assert recovery.done
+
+
 # --- matching the two gains ---
 
 
@@ -272,6 +364,38 @@ def test_the_gain_ratio_is_found_within_a_percent_from_noisy_frames():
     fit = fit_gain_ratio(*pair(planet_and_stars()))
     assert fit is not None
     assert fit.ratio == pytest.approx(32.0, rel=0.01)
+
+
+def noisy_highlights():
+    # Two broad brightness levels, like the lit QHY585 scene at gains 160
+    # and 200. Only the bright region clips, and only on positive noise.
+    rng = np.random.default_rng(585)
+    shape = (480, 640)
+    signal = np.where(rng.random(shape) < 0.2, 16000, 46000)
+    electrons = np.maximum(signal + rng.normal(0, 3600, shape), 0) / 1250
+
+    def shot(gain):
+        counts = 1920 + gain * rng.poisson(electrons) * 1250
+        return np.clip(np.rint(counts), 0, 65520).astype(np.uint16)
+
+    return shot(0.25), shot(1), shot(1)
+
+
+def test_shot_noise_near_saturation_does_not_lower_the_gain_ratio():
+    low, first, high = noisy_highlights()
+    assert 0.01 < np.mean(high == 65520) < 0.04
+    fit = fit_gain_ratio(low, first, high)
+    assert fit is not None
+    assert fit.ratio == pytest.approx(4.0, rel=0.01)
+
+
+def test_blend_does_not_darken_noisy_highlights():
+    low, _, high = noisy_highlights()
+    # Use the true coefficients to isolate blending from the fit.
+    result = merge(low, high, slope=0.25, intercept=1440)
+    assert result.mean() == pytest.approx(low.mean(), rel=0.005)
+    clipped = high >= 0.85 * 65535
+    assert np.array_equal(result[clipped], low[clipped])
 
 
 def test_the_ratio_is_not_dragged_down_by_a_noisy_star_gain_over_a_mostly_dark_sky():

@@ -253,6 +253,18 @@ def test_the_hdr_read_mode_is_not_taken_at_8_bit(sdk):
     assert sdk.set_read_mode.call_args.args[1] == 0 and cam.get_hdr() is False
 
 
+def test_native_hdr_keeps_one_by_one_after_splicing_is_enabled(sdk):
+    sdk.get_read_mode_names.return_value = HDR_MODES
+    cam = QhyCamera()
+    cam.set_connect_bit_depth(16)
+    cam.set_connect_hdr(True)
+    cam.connect(CAMERA)
+    sdk.set_bin_mode.reset_mock()
+    assert cam.get_supported_bin_modes() == [1]
+    sdk.set_bin_mode.assert_not_called()
+    cam.disconnect()
+
+
 def test_hdr_is_not_offered_when_the_read_modes_cannot_be_queried(sdk):
     sdk.get_read_mode_names.side_effect = QhyError("GetQHYCCDNumberOfReadModes", QHYCCD_ERROR)
     cam = QhyCamera()

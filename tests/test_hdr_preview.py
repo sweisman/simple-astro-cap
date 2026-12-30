@@ -54,6 +54,16 @@ def test_hdr_separates_shadows_and_preserves_detail_in_lights(hdr_window):
     np.testing.assert_array_equal(frame.data, original)
 
 
+def test_reduced_preview_preserves_a_star_between_sampling_points(hdr_window):
+    frame = make_frame(1, w=100, h=100)
+    frame.data.fill(0)
+    frame.data[11, 11] = 65535
+    hdr_window._on_zoom_changed(0.5)
+    show(hdr_window, frame)
+    widget = hdr_window._live_view._image_widget
+    assert widget.grab().toImage().pixelColor(5, 5).red() > 0
+
+
 def test_stretch_can_be_bypassed_without_changing_hdr(hdr_window):
     win = hdr_window
     frame = qhy_scene()

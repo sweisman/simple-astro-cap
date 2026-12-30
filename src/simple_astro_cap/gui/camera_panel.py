@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -224,7 +224,7 @@ class CameraPanel(QGroupBox):
         self.star_gain_spin.setKeyboardTracking(False)
         self.star_gain_spin.setEnabled(False)
         self.star_gain_spin.setToolTip(
-            "Software HDR: the gain for the faint half of each frame (Gain is the bright half)")
+            "Software HDR: set Star gain above Gain to capture faint objects.")
         add_field("star_gain", "Star gain:", self.star_gain_spin)
         layout.setRowVisible(self.star_gain_spin, False)
 
@@ -282,16 +282,15 @@ class CameraPanel(QGroupBox):
         self.portrait_radio.toggled.connect(self.orientation_changed.emit)
         self.exposure_spin.valueChanged.connect(self._on_exposure_changed)
         self.exposure_unit_combo.currentIndexChanged.connect(self._on_exposure_changed)
-        self.auto_exposure_check.toggled.connect(self._on_auto_exposure_toggled)
-        self.soft_auto_exposure_check.toggled.connect(self._on_soft_auto_exposure_toggled)
+        self.auto_exposure_check.toggled.connect(self.auto_exposure_toggled.emit)
+        self.soft_auto_exposure_check.toggled.connect(self.soft_auto_exposure_toggled.emit)
         self.gain_spin.valueChanged.connect(lambda v: self.gain_changed.emit(v))
-        self.auto_gain_check.toggled.connect(self._on_auto_gain_toggled)
+        self.auto_gain_check.toggled.connect(self.auto_gain_toggled.emit)
         self.offset_spin.valueChanged.connect(lambda v: self.offset_changed.emit(v))
         self.hdr_check.toggled.connect(self._on_hdr_toggled)
         self.star_gain_spin.valueChanged.connect(lambda v: self.star_gain_changed.emit(v))
         self.usb_traffic_spin.valueChanged.connect(lambda v: self.usb_traffic_changed.emit(v))
-        for sig in (self.bit_depth_combo.currentIndexChanged, self.bin_combo.currentIndexChanged,
-                    self.auto_exposure_check.toggled, self.auto_gain_check.toggled):
+        for sig in (self.bit_depth_combo.currentIndexChanged, self.bin_combo.currentIndexChanged):
             sig.connect(lambda _v: self._update_hdr_enabled())
 
     # --- Keyboard navigation ---
@@ -300,6 +299,8 @@ class CameraPanel(QGroupBox):
         """Can this field be focused right now?"""
         if field.pre_connect and self._connected:
             return False
+        if field.name == "exposure" and not self.exposure_spin.isEnabled():
+            return False  # the layout wrapper stays enabled during auto-exposure
         if not field.widget.isEnabled() or field.widget.isHidden():
             return False
         return True
@@ -337,8 +338,7 @@ class CameraPanel(QGroupBox):
         w = field.widget
 
         if field.name == "exposure":
-            if not self.auto_exposure_check.isChecked():
-                self._adjust_exposure(-1)
+            self._adjust_exposure(-1)
         elif field.name == "gain":
             if not self.auto_gain_check.isChecked():
                 self.gain_spin.setValue(self.gain_spin.value() - self.gain_spin.singleStep())
@@ -362,8 +362,7 @@ class CameraPanel(QGroupBox):
         w = field.widget
 
         if field.name == "exposure":
-            if not self.auto_exposure_check.isChecked():
-                self._adjust_exposure(1)
+            self._adjust_exposure(1)
         elif field.name == "gain":
             if not self.auto_gain_check.isChecked():
                 self.gain_spin.setValue(self.gain_spin.value() + self.gain_spin.singleStep())
@@ -502,31 +501,15 @@ class CameraPanel(QGroupBox):
 
     # --- Signal handlers ---
 
-    def _on_auto_exposure_toggled(self, checked: bool) -> None:
-        if checked:
-            # Mutual exclusion: disable software auto
-            self.soft_auto_exposure_check.blockSignals(True)
-            self.soft_auto_exposure_check.setChecked(False)
-            self.soft_auto_exposure_check.blockSignals(False)
-        self.exposure_spin.setEnabled(not checked and not self.soft_auto_exposure_check.isChecked())
-        self.exposure_unit_combo.setEnabled(not checked and not self.soft_auto_exposure_check.isChecked())
-        self._show_reasons()
-        self.auto_exposure_toggled.emit(checked)
-
-    def _on_soft_auto_exposure_toggled(self, checked: bool) -> None:
-        if checked:
-            # Let the hardware toggle reach the camera before the software
-            # controller starts issuing manual exposure commands.
-            self.auto_exposure_check.setChecked(False)
-        self.exposure_spin.setEnabled(not checked and not self.auto_exposure_check.isChecked())
-        self.exposure_unit_combo.setEnabled(not checked and not self.auto_exposure_check.isChecked())
-        self._show_reasons()
-        self.soft_auto_exposure_toggled.emit(checked)
-
-    def _on_auto_gain_toggled(self, checked: bool) -> None:
-        self.gain_spin.setEnabled(not checked)
-        self._show_reasons()
-        self.auto_gain_toggled.emit(checked)
+    def display_auto(self, *, exposure: bool, gain: bool, software: bool) -> None:
+        """Show the accepted state without scheduling another camera write."""
+        for control, checked in ((self.auto_exposure_check, exposure),
+                                 (self.auto_gain_check, gain),
+                                 (self.soft_auto_exposure_check, software)):
+            with QSignalBlocker(control):
+                control.setChecked(checked)
+        self._update_hdr_enabled()
+        self._apply_hdr_locks()
 
     def _on_hdr_toggled(self, checked: bool) -> None:
         if checked:
@@ -546,6 +529,12 @@ class CameraPanel(QGroupBox):
         """The HDR checkbox means software HDR (the camera has no HDR mode)."""
         return self._hdr_available and not self._hdr_native
 
+    def display_hdr(self, enabled: bool) -> None:
+        """Reflect the actual mode and all its locks without commanding it again."""
+        with QSignalBlocker(self.hdr_check):
+            self.hdr_check.setChecked(enabled)
+        self._apply_hdr_locks()
+
     def _apply_hdr_locks(self) -> None:
         """Disable options that conflict with HDR while it is on."""
         hdr_on = self.hdr_check.isChecked()
@@ -562,8 +551,10 @@ class CameraPanel(QGroupBox):
         # in the software will have no effect." Grey them out rather than let
         # them look live while the camera ignores them. In software HDR, Gain
         # stays live: it is the planet gain.
-        # Auto-gain also owns gain_spin (_on_auto_gain_toggled), so honour it
-        # here too or turning HDR off would re-enable gain under auto-gain.
+        manual_exposure = (self._connected and not self.auto_exposure_check.isChecked()
+                           and not self.soft_auto_exposure_check.isChecked())
+        self.exposure_spin.setEnabled(manual_exposure)
+        self.exposure_unit_combo.setEnabled(manual_exposure)
         # Gain stays adjustable while recording (as exposure does); changes
         # are logged to the session .txt. Bin/offset stay locked.
         self.gain_spin.setEnabled(
@@ -830,19 +821,14 @@ class CameraPanel(QGroupBox):
         self.soft_auto_exposure_check.setEnabled(connected)
         self._set_postconnect_labels_enabled(connected)
         if not connected:
-            # Reset auto checkboxes when disconnecting
-            self.auto_exposure_check.setChecked(False)
-            self.auto_exposure_check.setEnabled(False)
-            self.auto_gain_check.setChecked(False)
-            self.auto_gain_check.setEnabled(False)
             self._auto_exposure_supported = False
             self._auto_gain_supported = False
-            self.soft_auto_exposure_check.setChecked(False)
             # HDR is cleared silently so the saved setting survives a
             # disconnect (MainWindow re-applies it on the next connect).
             self.hdr_check.blockSignals(True)
             self.hdr_check.setChecked(False)
             self.hdr_check.blockSignals(False)
+            self.display_auto(exposure=False, gain=False, software=False)
             self.set_usb_traffic(None)
         self._update_hdr_enabled()
 

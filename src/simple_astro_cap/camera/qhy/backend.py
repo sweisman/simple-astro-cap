@@ -329,6 +329,10 @@ class QhyCamera(CameraBase):
         current bin mode afterwards.
         """
         self._require_connected()
+        if self._hdr_active:
+            # Linearity HDR requires 1x1. Probing other modes would change
+            # the readout after the camera has already enabled splicing.
+            return [1]
         sdk = self._get_sdk()
         modes = [1]  # 1x1 always works even if not reported by SDK
         for factor, ctrl in _BIN_CONTROL_MAP.items():
@@ -467,9 +471,8 @@ class QhyCamera(CameraBase):
         if enabled != self._hdr_active:
             raise RuntimeError("Native HDR is chosen at connect on this camera: "
                                "set_connect_hdr() and reconnect")
-        if enabled:
-            self._get_sdk().set_param(self._handle, ControlId.CONTROL_HDR, float(HdrMode.SPLICE))
-            log.info("Native HDR on (Linearity HDR read mode, splicing)")
+        # _configure_opened already wrote SPLICE before marking us connected.
+        # Confirming the active read mode must be idempotent.
 
     def get_hdr(self) -> bool:
         return self._connected and self._hdr_active
@@ -651,4 +654,5 @@ class QhyCamera(CameraBase):
             capture_mono_ns=mono_ns,
             capture_utc_ns=utc_ns,
             sequence=self._frame_seq,
+            hardware_hdr=self._hdr_active,
         )

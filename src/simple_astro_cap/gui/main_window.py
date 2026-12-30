@@ -72,6 +72,7 @@ class MainWindow(QMainWindow):
         self._recorder: RecorderBase | None = None
         self._finish_thread: threading.Thread | None = None
         self._connecting = False
+        self._sensor_size: tuple[int, int] | None = None  # selected camera, across reconnects
         self._finish_losses: dict[str, int | None] = {}
         self._finish_started = 0.0
         self._disconnect_pending = False
@@ -382,6 +383,7 @@ class MainWindow(QMainWindow):
         connect() will reuse it.
         """
         self._status_cam.setText("Loading camera info...")
+        self._sensor_size = None
         QApplication.processEvents()
         has_hdr = False
         try:
@@ -389,7 +391,8 @@ class MainWindow(QMainWindow):
                 self._camera.pre_open(camera_id)
                 info = self._camera.get_pre_open_info()
                 if info:
-                    self._camera_panel.set_sensor_size(info.sensor_width, info.sensor_height)
+                    self._sensor_size = (info.sensor_width, info.sensor_height)
+                    self._camera_panel.set_sensor_size(*self._sensor_size)
                     has_hdr = info.has_hdr
                     log.info("Camera %s: %dx%d", camera_id, info.sensor_width, info.sensor_height)
         except Exception as e:
@@ -430,9 +433,10 @@ class MainWindow(QMainWindow):
                 roi_w, roi_h = resolution
                 # A smaller resolution is the middle of the sensor, on the
                 # optical axis, not its top-left corner.
-                info = getattr(self._camera, "get_pre_open_info", lambda: None)()
-                if info is not None:
-                    roi = centered_roi(info.sensor_width, info.sensor_height, roi_w, roi_h)
+                # MultiCamera releases its backend on disconnect. Retain the
+                # geometry used to populate the resolution choices.
+                if self._sensor_size is not None:
+                    roi = centered_roi(*self._sensor_size, roi_w, roi_h)
                 else:
                     roi = ROI(0, 0, roi_w, roi_h)
                 self._camera.set_connect_roi(roi)
@@ -467,7 +471,8 @@ class MainWindow(QMainWindow):
 
         # Populate resolution options if not already set by pre_open
         if self._camera_panel.resolution_combo.count() <= 1:
-            self._camera_panel.set_sensor_size(info.sensor_width, info.sensor_height)
+            self._sensor_size = (info.sensor_width, info.sensor_height)
+            self._camera_panel.set_sensor_size(*self._sensor_size)
 
         # Set param ranges
         for param in (Param.EXPOSURE, Param.GAIN, Param.OFFSET):
@@ -477,15 +482,19 @@ class MainWindow(QMainWindow):
 
         # Push the panel's exposure/gain to the camera: backends connect with
         # their own defaults, and the panel restored saved values silently.
+        native_hdr = self._camera.supports_hdr()
+        fixed_hdr = native_hdr and self._camera.hdr_needs_reconnect()
+        in_hdr = fixed_hdr and self._camera.get_hdr()
         try:
             self._camera.set_exposure(self._camera_panel.get_exposure_us())
-            self._camera.set_gain(self._camera_panel.gain_spin.value())
+            if not in_hdr:
+                self._camera.set_gain(self._camera_panel.gain_spin.value())
         except Exception as e:
             log.warning("Failed to apply saved exposure/gain: %s", e)
 
         # Apply saved offset to camera
         offset_range = self._camera.get_param_range(Param.OFFSET)
-        if offset_range is not None:
+        if offset_range is not None and not in_hdr:
             offset_val = self._camera_panel.offset_spin.value()
             try:
                 self._camera.set_param(Param.OFFSET, offset_val)
@@ -502,9 +511,12 @@ class MainWindow(QMainWindow):
         # HDR: the sensor's mode where the camera has one, software HDR where
         # it does not; usable in 16-bit. Re-apply the saved state (the checkbox
         # is cleared on disconnect).
-        native_hdr = self._camera.supports_hdr()
         self._camera_panel.set_hdr_capability(native_hdr)
-        if bit_depth == 16 and self._settings.hdr:
+        if fixed_hdr:
+            # The backend has already selected the read mode and enabled
+            # splicing. Replaying the checkbox would issue a second SDK write.
+            self._display_native_hdr(in_hdr)
+        elif bit_depth == 16 and self._settings.hdr:
             self._camera_panel.hdr_check.setChecked(True)  # emits hdr_toggled
         elif native_hdr:
             try:
@@ -573,6 +585,7 @@ class MainWindow(QMainWindow):
             self._harness = None
         self._close_soft_hdr()  # the setting itself is kept for the next connect
         self._display_bridge.cancel_snapshot()
+        self._snap_pending = False
         self._display_bridge.take()  # never show a frame from a previous session
         try:
             self._camera.disconnect()
@@ -691,33 +704,23 @@ class MainWindow(QMainWindow):
                 self._histogram.update_histogram(frame.data)
                 self._histogram_counter = 0
 
-        # Downsample for display when zoom < 100%
+        # Keep sensor dimensions through tone mapping. LiveView applies the
+        # selected zoom once, with filtering so small stars survive reduction.
         display_data = frame.data
-        scale = self._live_view.zoom_scale
-        if scale is None:
-            # Fit-to-viewport: compute step from viewport size
-            vp = self._live_view.viewport().size()
-            h, w = display_data.shape
-            step = max(1, max(h // max(vp.height(), 1), w // max(vp.width(), 1)))
-        elif scale < 1.0:
-            step = max(1, int(1.0 / scale))
-        else:
-            step = 1
-        if step > 1:
-            display_data = display_data[::step, ::step]
         if self._portrait:
             # Display-only: recordings and snaps keep native sensor
             # orientation so the Bayer pattern tag stays valid.
             display_data = np.rot90(display_data)
         display_bits = frame.bit_depth
         if self._hdr_stretch is not None and self._hdr_stretch_check.isChecked():
-            # Apply the manual controls after stretching. Only look up pixels
-            # we actually draw, leaving the shared capture frame untouched.
+            # Apply the manual controls after stretching, on the lookup table.
             shades = self._hdr_stretch.lookup(frame.data)
             display_data = self._apply_display_adjustments(shades)[display_data]
             display_bits = 8
-        else:
-            display_data = self._apply_display_adjustments(np.ascontiguousarray(display_data))
+        elif self._brightness_spin.value() != 0 or self._contrast_spin.value() != 50:
+            # Avoid full-resolution floating-point temporaries for manual controls.
+            levels = np.arange(1 << display_bits, dtype=display_data.dtype)
+            display_data = self._apply_display_adjustments(levels)[display_data]
         dh, dw = display_data.shape
         display_frame = Frame(
             data=display_data,
@@ -859,7 +862,7 @@ class MainWindow(QMainWindow):
                 and self._apply_param("Exposure", self._camera.set_exposure, us)):
             self._log_rec_event(f"exposure_us={us:.0f}")
             if self._soft_hdr is not None:
-                self._soft_hdr.restart()  # both gains look different now
+                self._soft_hdr.restart(us)  # both gains look different now
 
     def _on_gain_changed(self, value: float) -> None:
         if not self._camera.is_connected():
@@ -869,6 +872,10 @@ class MainWindow(QMainWindow):
             self._soft_hdr.set_gains(value, self._camera_panel.star_gain_spin.value())
             self._log_rec_event(f"gain={value:.0f}")
         elif self._apply_param("Gain", self._camera.set_gain, value):
+            if self._harness is not None:
+                # A new manual target supersedes recovery from the old pair.
+                # It may even be the previous star gain.
+                self._harness.set_stage(None)
             self._log_rec_event(f"gain={value:.0f}")
 
     def _on_star_gain_changed(self, value: float) -> None:
@@ -892,27 +899,47 @@ class MainWindow(QMainWindow):
             self._rec_events.append(f"{stamp} {change}")
 
     def _on_auto_exposure_toggled(self, enabled: bool) -> None:
-        if self._camera.is_connected() and self._camera.supports_auto_exposure():
-            # Disable software auto if hardware auto is being enabled
-            if enabled and self._soft_auto is not None:
-                self._remove_soft_auto()
-            try:
-                self._camera.set_auto_exposure(enabled)
-            except Exception as e:
-                log.warning("Failed to set auto-exposure: %s", e)
-                self._status_rec.setText(f"Auto-exposure error: {e}")
-                return
-            # Sync gain checkbox when coupled
-            if self._camera.auto_exposure_gain_coupled():
-                self._camera_panel.auto_gain_check.blockSignals(True)
-                self._camera_panel.auto_gain_check.setChecked(enabled)
-                self._camera_panel.auto_gain_check.blockSignals(False)
+        self._set_hardware_auto(enabled, gain=False)
+
+    def _on_auto_gain_toggled(self, enabled: bool) -> None:
+        self._set_hardware_auto(enabled, gain=True)
+
+    def _set_hardware_auto(self, enabled: bool, *, gain: bool) -> None:
+        """One command for either entry point on cameras with coupled controls."""
+        cam, panel = self._camera, self._camera_panel
+        if not cam.is_connected():
+            return
+        coupled = cam.auto_exposure_gain_coupled()
+        exposure = panel.auto_exposure_check.isChecked()
+        auto_gain = panel.auto_gain_check.isChecked()
+        try:
+            if gain:
+                cam.set_auto_gain(enabled)
+            else:
+                cam.set_auto_exposure(enabled)
+        except Exception as e:
+            label = "Auto-gain" if gain else "Auto-exposure"
+            log.warning("%s error: %s", label, e)
+            self._status_rec.setText(f"{label} error: {e}")
+            enabled = not enabled  # undo the user's toggle
+        if coupled or gain:
+            auto_gain = enabled
+        if coupled or not gain:
+            exposure = enabled
+        if exposure:
+            self._remove_soft_auto()
+        panel.display_auto(exposure=exposure, gain=auto_gain, software=self._soft_auto is not None)
         self._update_auto_poll_timer()
 
     def _on_soft_auto_exposure_toggled(self, enabled: bool) -> None:
         if not self._camera.is_connected() or not self._harness:
             return
+        panel = self._camera_panel
         if enabled:
+            if panel.auto_exposure_check.isChecked():
+                self._set_hardware_auto(False, gain=False)
+                if panel.auto_exposure_check.isChecked():
+                    return  # the camera refused to release exposure
             self._soft_auto = SoftwareAutoExposure(self._camera)
             self._harness.add_consumer(self._soft_auto)
             log.info("Software auto-exposure enabled")
@@ -920,6 +947,8 @@ class MainWindow(QMainWindow):
             # The camera can be one step ahead of the 500 ms display poll.
             self._poll_auto_values()
             self._remove_soft_auto()
+        panel.display_auto(exposure=panel.auto_exposure_check.isChecked(),
+                           gain=panel.auto_gain_check.isChecked(), software=enabled)
         self._update_auto_poll_timer()
 
     def _remove_soft_auto(self) -> None:
@@ -930,21 +959,6 @@ class MainWindow(QMainWindow):
             self._soft_auto = None
             self._camera_panel.display_soft_auto_status("")
             log.info("Software auto-exposure disabled")
-
-    def _on_auto_gain_toggled(self, enabled: bool) -> None:
-        if self._camera.is_connected() and self._camera.supports_auto_gain():
-            try:
-                self._camera.set_auto_gain(enabled)
-            except Exception as e:
-                log.warning("Failed to set auto-gain: %s", e)
-                self._status_rec.setText(f"Auto-gain error: {e}")
-                return
-            # Sync exposure checkbox when coupled
-            if self._camera.auto_exposure_gain_coupled():
-                self._camera_panel.auto_exposure_check.blockSignals(True)
-                self._camera_panel.auto_exposure_check.setChecked(enabled)
-                self._camera_panel.auto_exposure_check.blockSignals(False)
-        self._update_auto_poll_timer()
 
     def _update_auto_poll_timer(self) -> None:
         """Start or stop the auto-value polling timer based on checkbox state."""
@@ -986,7 +1000,7 @@ class MainWindow(QMainWindow):
         if enabled:
             panel = self._camera_panel
             self._soft_hdr = SoftHdr(self._camera, panel.gain_spin.value(),
-                                     panel.star_gain_spin.value())
+                                     panel.star_gain_spin.value(), panel.get_exposure_us())
             if self._harness:
                 self._harness.set_stage(self._soft_hdr)
             self._fps_resync = True
@@ -1000,9 +1014,15 @@ class MainWindow(QMainWindow):
         """Take software HDR out of the capture thread; the camera goes back to Gain."""
         if self._soft_hdr is None:
             return
-        if self._harness:
-            self._harness.set_stage(None)
-        self._soft_hdr.close()
+        try:
+            recovery = self._soft_hdr.close()
+        except Exception as e:
+            if self._harness:
+                raise
+            log.warning("Could not restore gain on disconnect: %s", e)
+        else:
+            if self._harness:
+                self._harness.set_stage(recovery)
         self._soft_hdr = None
         self._fps_resync = True
         log.info("Software HDR off")
@@ -1013,28 +1033,38 @@ class MainWindow(QMainWindow):
         if not self._camera.is_connected():
             return
         if not self._camera.supports_hdr():
-            self._set_soft_hdr(enabled)
+            try:
+                self._set_soft_hdr(enabled)
+            except Exception as e:
+                self._camera_panel.display_hdr(self._soft_hdr is not None)
+                self._status_rec.setText(f"HDR error: {e}")
             return
-        if self._camera.hdr_needs_reconnect() and self._camera.get_hdr() != enabled:
-            self._reconnect_for_hdr(enabled)
+        if self._camera.hdr_needs_reconnect():
+            if self._camera.get_hdr() != enabled:
+                self._reconnect_for_hdr(enabled)
+            else:
+                self._display_native_hdr(enabled)
             return
         was_running = self._harness and self._harness.is_running()
         if was_running:
             if not self._harness.stop():
+                self._camera_panel.display_hdr(self._settings.hdr)
                 self._status_rec.setText("Capture is still stopping; HDR unchanged")
                 return
         try:
             self._camera.set_hdr(enabled)
-            self._settings.hdr = enabled
         except Exception as e:
             log.warning("Failed to set HDR: %s", e)
             self._status_rec.setText(f"HDR error: {e}")
-            enabled = not enabled
-            self._camera_panel.hdr_check.blockSignals(True)
-            self._camera_panel.hdr_check.setChecked(enabled)
-            self._camera_panel.hdr_check.blockSignals(False)
+        self._display_native_hdr(self._camera.get_hdr())
         if was_running:
             self._restart_live()
+
+    def _display_native_hdr(self, enabled: bool) -> None:
+        # An 8-bit connection cannot use HDR. Keep the 16-bit preference.
+        if self._camera.get_bit_depth() == 16:
+            self._settings.hdr = enabled
+        self._camera_panel.display_hdr(enabled)
         self._set_hdr_preview(enabled)
         self._status_hdr.setText("HDR" if enabled else "")
 
@@ -1043,17 +1073,22 @@ class MainWindow(QMainWindow):
         with the other choice. The connect path re-applies everything else."""
         previous = self._settings.hdr
         if not self._connecting:
+            restore_auto = self._soft_auto is not None
+            if restore_auto:
+                self._poll_auto_values()
             self._settings.hdr = enabled
             self._on_disconnect()
             if not self._camera.is_connected():
-                self._on_connect()  # ticks the checkbox again if HDR came up
+                self._on_connect()
+                if not self._camera.is_connected():
+                    self._settings.hdr = previous
+                elif restore_auto and self._camera_panel.soft_auto_exposure_check.isEnabled():
+                    self._camera_panel.soft_auto_exposure_check.setChecked(True)
                 return
         # Asked for during a connect that did not give it, or the disconnect
         # was put off (capture still stopping): leave the camera as it is.
         self._settings.hdr = previous
-        self._camera_panel.hdr_check.blockSignals(True)
-        self._camera_panel.hdr_check.setChecked(self._camera.get_hdr())
-        self._camera_panel.hdr_check.blockSignals(False)
+        self._camera_panel.display_hdr(previous)
         self._status_rec.setText("HDR unchanged: the camera could not be reconnected just now")
 
     def _on_orientation_changed(self, portrait: bool) -> None:
@@ -1089,7 +1124,7 @@ class MainWindow(QMainWindow):
         if self._recorder is not None:
             return  # the Snap button is disabled while recording; so is its key
         self._snap_pending = True
-        self._display_bridge.request_snapshot()
+        self._display_bridge.request_snapshot(time.monotonic_ns())
         self._status_rec.setText("Snap: waiting for next frame...")
 
     def _next_snap_stem(self, frame: Frame) -> str:
@@ -1107,17 +1142,24 @@ class MainWindow(QMainWindow):
             return
         self._snap_pending = False
         try:
-            extra = {"Gain": f"{self._camera.get_gain():.0f}",
-                     "ExposureUs": f"{self._camera.get_exposure():.0f}"}
-            if self._soft_hdr is not None:
-                # The camera's own gain is whichever of the two it is on now.
-                ratio = self._soft_hdr.status().gain_ratio
-                extra["Gain"] = f"{self._camera_panel.gain_spin.value():.0f}"
-                extra["HdrStarGain"] = f"{self._camera_panel.star_gain_spin.value():.0f}"
+            # A queued snapshot may outlive its HDR controller or its settings.
+            hdr = frame.software_hdr
+            exposure = (hdr.exposure_us if hdr is not None and hdr.exposure_us is not None
+                        else self._camera.get_exposure())
+            extra = {"ExposureUs": f"{exposure:.0f}"}
+            if hdr is not None:
+                ratio = hdr.gain_ratio
+                extra["Gain"] = f"{hdr.planet_gain:.0f}"
+                extra["HdrStarGain"] = f"{hdr.star_gain:.0f}"
                 extra["Hdr"] = (f"software, gain ratio {ratio:.2f}" if ratio
                                 else "software, not merged (planet gain only)")
-            elif self._camera_panel.hdr_check.isChecked():
+                if hdr.star_utc_ns is not None:
+                    extra["HdrStarCaptureUnixNs"] = str(hdr.star_utc_ns)
+            elif frame.hardware_hdr:
                 extra["Hdr"] = "hardware"
+                extra["Gain"] = "camera-controlled"
+            else:
+                extra["Gain"] = f"{self._camera.get_gain():.0f}"
             filename = self._write_snapshot(frame, self._next_snap_stem(frame), extra)
         except Exception as e:
             log.error("Snapshot failed: %s", e)
@@ -1177,6 +1219,7 @@ class MainWindow(QMainWindow):
                 or not self._harness or not self._harness.is_running()):
             return
 
+        capture_from_ns = time.monotonic_ns()
         fmt = self._recording_panel.format_name
         output_dir = self._recording_panel.output_dir
         max_frames = self._recording_panel.max_frames
@@ -1202,6 +1245,7 @@ class MainWindow(QMainWindow):
         frame_w, frame_h = roi.width, roi.height
         bit_depth = self._camera.get_bit_depth()
         common_kw = dict(
+            capture_from_ns=capture_from_ns,
             width=frame_w,
             height=frame_h,
             bit_depth=bit_depth,
@@ -1249,6 +1293,7 @@ class MainWindow(QMainWindow):
             start_gain=self._camera_panel.gain_spin.value(),
             hdr=self._camera_panel.hdr_check.isChecked(),
             hdr_software=self._soft_hdr is not None,
+            star_gain=self._camera_panel.star_gain_spin.value(),
             usb_traffic=(None if self._camera_panel.usb_traffic_spin.isHidden()
                          else self._camera_panel.usb_traffic_spin.value()),
             bit_depth=bit_depth,
@@ -1422,7 +1467,10 @@ class MainWindow(QMainWindow):
         txt_path: Path = meta["txt_path"]
         end_time = datetime.now()
         end_exposure_us = self._camera_panel.get_exposure_us()
-        end_gain = self._camera_panel.gain_spin.value()
+        native_hdr = meta["hdr"] and not meta["hdr_software"]
+        start_gain = "camera-controlled" if native_hdr else f"{meta['start_gain']:.0f}"
+        end_gain = ("camera-controlled" if native_hdr
+                    else f"{self._camera_panel.gain_spin.value():.0f}")
         seq = meta["sequence"]
 
         lines = [
@@ -1468,8 +1516,8 @@ class MainWindow(QMainWindow):
         lines += [
             f"start_exposure_us: {meta['start_exposure_us']:.0f}",
             f"end_exposure_us: {end_exposure_us:.0f}",
-            f"start_gain: {meta['start_gain']:.0f}",
-            f"end_gain: {end_gain:.0f}",
+            f"start_gain: {start_gain}",
+            f"end_gain: {end_gain}",
             *([f"usb_traffic: {meta['usb_traffic']:.0f}"] if meta.get("usb_traffic") is not None else []),
             f"bit_depth: {meta['bit_depth']}",
             f"resolution: {meta['width']}x{meta['height']}",
@@ -1500,21 +1548,16 @@ class MainWindow(QMainWindow):
 
     def _soft_hdr_session_lines(self) -> list[str]:
         """What a software HDR recording is made of, for its session file."""
-        lines = ["hdr: software (gain alternated between gain and hdr_star_gain at a "
-                 "fixed exposure; each frame is one pair merged, in gain's units)",
-                 f"hdr_star_gain: {self._camera_panel.star_gain_spin.value():.0f}"]
-        hdr, span = self._soft_hdr, self._recorder.sequence_span if self._recorder else None
-        if hdr is None:
-            return lines
-        ratio = hdr.status().gain_ratio
-        lines.append("hdr_gain_ratio: " + (f"{ratio:.2f}" if ratio else "not measured"))
-        if span is not None:
-            # The rest went out at the planet gain alone: nothing in the
-            # picture was bright enough to match the two gains on, or they
-            # were being matched again after a setting changed.
-            made = span[1] - span[0] + 1
-            lines.append(f"hdr_frames_merged: {made - hdr.unmerged_between(*span)} of {made}")
-        return lines
+        recorder = self._recorder
+        assert recorder is not None and self._rec_meta is not None
+        ratio = recorder.hdr_gain_ratio
+        return [
+            "hdr: software (timestamps and units follow the planet frame, "
+            "unmerged frames use planet gain alone)",
+            f"hdr_star_gain: {self._rec_meta['star_gain']:.0f}",
+            "hdr_gain_ratio: " + (f"{ratio:.2f}" if ratio else "not measured"),
+            f"hdr_frames_merged: {recorder.hdr_frames_merged} of {recorder.frames_written()}",
+        ]
 
     # --- Settings ---
 

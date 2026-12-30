@@ -57,6 +57,9 @@ class RecorderBase(FrameConsumer):
         self._lock = threading.RLock()
         self._recording = False
         self._count = 0
+        self.hdr_frames_merged = 0
+        self.hdr_gain_ratio: float | None = None
+        self._capture_from_ns = 0
         self._max_frames: int | None = None
         self._max_duration: float = 0.0
         self._target_fps: float = 0.0
@@ -161,6 +164,7 @@ class RecorderBase(FrameConsumer):
         self._stop_reason = "error"
 
     def _begin(self, *, max_frames: int | None = None,
+               capture_from_ns: int = 0,
                max_duration: float = 0.0,
                target_fps: float = 0.0,
                space_path: Path | None = None) -> None:
@@ -171,6 +175,9 @@ class RecorderBase(FrameConsumer):
         with reason ``'disk_low'`` before the disk fills.
         """
         self._count = 0
+        self.hdr_frames_merged = 0
+        self.hdr_gain_ratio = None
+        self._capture_from_ns = capture_from_ns
         self._max_frames = max_frames
         self._max_duration = max_duration
         self._target_fps = target_fps
@@ -246,6 +253,8 @@ class RecorderBase(FrameConsumer):
         # Manual stop excludes later captures but still flushes the earlier
         # queue. Duration/FPS decisions must not depend on disk speed.
         captured = frame.capture_mono_ns
+        if captured < self._capture_from_ns:
+            return  # the first half of a software HDR pair predates Record
         if self._stop_capture_ns is not None and captured >= self._stop_capture_ns:
             return
         if self._max_frames is not None and self._count >= self._max_frames:
@@ -283,6 +292,10 @@ class RecorderBase(FrameConsumer):
             return
         self._check_geometry(frame)
         self._write_frame(frame)
+        # Count only completed writes, after queue loss and FPS filtering.
+        if frame.software_hdr is not None and frame.software_hdr.gain_ratio is not None:
+            self.hdr_frames_merged += 1
+            self.hdr_gain_ratio = frame.software_hdr.gain_ratio
         if self._count == 0:
             self._first_written_ns = captured
             self._first_written_utc_ns = frame.capture_utc_ns

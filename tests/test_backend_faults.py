@@ -41,6 +41,30 @@ def _info(width: int, height: int) -> CameraInfo:
                       max_bit_depth=16, is_color=False)
 
 
+@pytest.mark.parametrize("cls,read,write", [
+    (AsiCamera, "get_control_value", "set_control_value"),
+    (PlayerOneCamera, "get_config", "set_config"),
+])
+def test_auto_flags_follow_only_successful_writes_and_clear_on_disconnect(
+        cls, read, write, monkeypatch):
+    sdk = Mock()
+    cam = _streaming(cls, monkeypatch, sdk)
+    getattr(sdk, read).return_value = (20, False)
+    setter = getattr(sdk, write)
+    setter.side_effect = RuntimeError("control rejected")
+    for change in (cam.set_auto_gain, cam.set_auto_exposure):
+        with pytest.raises(RuntimeError):
+            change(True)
+    setter.side_effect = None
+    cam.set_gain(25)
+    cam.set_exposure(4000)
+    assert not any(c.kwargs["auto"] for c in setter.call_args_list[-2:])
+    cam.set_auto_gain(True)
+    cam.set_auto_exposure(True)
+    cam.disconnect()
+    assert not cam._auto_gain and not cam._auto_exposure
+
+
 @pytest.mark.parametrize("cls,stop_call,error", STOP_FAILURES)
 def test_a_failed_stop_still_leaves_the_stream_marked_stopped(
         monkeypatch, cls, stop_call, error):

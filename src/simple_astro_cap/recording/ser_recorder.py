@@ -135,6 +135,7 @@ class SerRecorder(RecorderBase):
 
         self._frame_geometry = (width, height, bit_depth) if width > 0 and height > 0 else None
         self._begin(
+            capture_from_ns=int(kwargs.get("capture_from_ns", 0)),
             max_frames=int(max_frames) if max_frames is not None else None,
             max_duration=float(max_duration) if max_duration else 0.0,
             target_fps=float(target_fps) if target_fps else 0.0,

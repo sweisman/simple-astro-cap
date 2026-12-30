@@ -328,4 +328,5 @@ class SimCamera(CameraBase):
             capture_mono_ns=mono_ns,
             capture_utc_ns=utc_ns,
             sequence=self._seq,
+            hardware_hdr=self._hdr,
         )

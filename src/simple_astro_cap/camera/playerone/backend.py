@@ -179,6 +179,8 @@ class PlayerOneCamera(CameraBase):
         self._connected = False
         self._camera_id = None
         self._info = None
+        self._auto_exposure = False
+        self._auto_gain = False
         log.info("Disconnected")
 
     def is_connected(self) -> bool:
@@ -265,18 +267,18 @@ class PlayerOneCamera(CameraBase):
 
     def set_auto_exposure(self, enabled: bool) -> None:
         self._require_connected()
-        self._auto_exposure = enabled
         val, _ = self._get_sdk().get_config(self._camera_id, POAConfig.EXPOSURE)
         self._get_sdk().set_config(
             self._camera_id, POAConfig.EXPOSURE, val, auto=enabled)
+        self._auto_exposure = enabled
         log.info("Auto-exposure %s", "enabled" if enabled else "disabled")
 
     def set_auto_gain(self, enabled: bool) -> None:
         self._require_connected()
-        self._auto_gain = enabled
         val, _ = self._get_sdk().get_config(self._camera_id, POAConfig.GAIN)
         self._get_sdk().set_config(
             self._camera_id, POAConfig.GAIN, val, auto=enabled)
+        self._auto_gain = enabled
         log.info("Auto-gain %s", "enabled" if enabled else "disabled")
 
     def get_auto_exposure(self) -> bool:
