@@ -62,6 +62,11 @@ _STALL_WARN_S = 5.0
 # Shortest time between two redraws of the live view (30 a second).
 _DISPLAY_INTERVAL_S = 1 / 30
 
+# Measured on this mono model only. The SDK dropped raw frames at full
+# bandwidth in 8-bit live view and while merging software HDR pairs.
+_ASI678MM = "ZWO ASI678MM"
+_ASI678MM_BANDWIDTH = {"8-bit": 60, "16-bit": 100, "HDR": 40}
+
 
 class MainWindow(QMainWindow):
     def __init__(self, camera: CameraBase):
@@ -501,8 +506,6 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
-        self._setup_usb_traffic(info.model)
-
         # Enable auto checkboxes based on camera capabilities
         self._camera_panel.set_auto_capabilities(
             auto_exposure=self._camera.supports_auto_exposure(),
@@ -523,6 +526,8 @@ class MainWindow(QMainWindow):
                 self._camera.set_hdr(False)  # don't inherit a stale sensor state
             except Exception as e:
                 log.warning("Failed to clear HDR on connect: %s", e)
+        # A restored software HDR session must start in its own USB mode.
+        self._setup_usb_traffic(info.model)
         self._status_cam.setText(f"{info.model}")
         self._status_res.setText(f"{roi.width}x{roi.height} {bit_depth}bit")
 
@@ -543,7 +548,7 @@ class MainWindow(QMainWindow):
         self._display_group.setEnabled(True)
 
     def _setup_usb_traffic(self, model: str) -> None:
-        """Show the camera's USB rate control, at the value last used with this model."""
+        """Set up the rate on connect and when the ASI678MM switches HDR mode."""
         self._camera_model = model
         panel = self._camera_panel
         try:
@@ -551,16 +556,30 @@ class MainWindow(QMainWindow):
             if prange is None:
                 panel.set_usb_traffic(None)
                 return
-            saved = self._settings.usb_traffic.get(model)
-            if saved is not None:
-                self._camera.set_param(
-                    Param.USB_TRAFFIC, min(max(saved, prange.min_val), prange.max_val))
+            label, tip = self._camera.usb_traffic_label()
+            preset = None
+            if model == _ASI678MM:
+                mode = "HDR" if self._soft_hdr is not None else f"{self._camera.get_bit_depth()}-bit"
+                preset = _ASI678MM_BANDWIDTH[mode]
+                if mode != self._settings.asi678mm_usb_mode:
+                    self._settings.asi678mm_usb_mode = mode
+                    self._settings.usb_traffic.pop(model, None)
+                tip += (f"\nThe {mode} preset is {preset}%. Manual changes last until "
+                        "you switch bit depth or toggle HDR.")
+            target = self._settings.usb_traffic.get(model, preset)
+            if target is not None:
+                target = min(max(target, prange.min_val), prange.max_val)
+                if preset is None:
+                    self._camera.set_param(Param.USB_TRAFFIC, target)
+                elif self._camera.get_param(Param.USB_TRAFFIC) != target:
+                    # On refusal leave the field editable at the actual rate.
+                    self._apply_param(label, self._camera.set_param, Param.USB_TRAFFIC, target)
             value = self._camera.get_param(Param.USB_TRAFFIC)
         except Exception as e:
             log.warning("USB traffic control not usable: %s", e)
             panel.set_usb_traffic(None)
             return
-        panel.set_usb_traffic(prange, *self._camera.usb_traffic_label(), value)
+        panel.set_usb_traffic(prange, label, tip, value)
 
     def _on_usb_traffic_changed(self, value: float) -> None:
         if (self._camera.is_connected()
@@ -996,6 +1015,8 @@ class MainWindow(QMainWindow):
         """Software HDR, for a camera without a sensor HDR mode: a stage on the
         capture thread alternates the gain between Gain and Star gain and
         merges the frames (pipeline/soft_hdr.py)."""
+        if enabled and self._camera.get_bit_depth() != 16:
+            raise ValueError("Software HDR requires 16-bit capture")
         self._close_soft_hdr()
         if enabled:
             panel = self._camera_panel
@@ -1007,6 +1028,8 @@ class MainWindow(QMainWindow):
             log.info("Software HDR on: gains %.0f and %.0f",
                      panel.gain_spin.value(), panel.star_gain_spin.value())
         self._settings.hdr = enabled
+        if self._harness and self._camera_model == _ASI678MM:
+            self._setup_usb_traffic(self._camera_model)
         self._set_hdr_preview(enabled)
         self._status_hdr.setText(self._soft_hdr.status().text if self._soft_hdr else "")
 
@@ -1621,6 +1644,7 @@ class MainWindow(QMainWindow):
             hdr=self._settings.hdr,
             star_gain=self._camera_panel.star_gain_spin.value(),
             usb_traffic=dict(self._settings.usb_traffic),
+            asi678mm_usb_mode=self._settings.asi678mm_usb_mode,
         )
 
     # --- Cleanup ---

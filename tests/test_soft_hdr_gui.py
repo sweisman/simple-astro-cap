@@ -41,6 +41,15 @@ def test_software_hdr_needs_16_bit(tmp_path, monkeypatch):
         panel = win._camera_panel
         assert not panel.hdr_check.isHidden() and not panel.hdr_check.isEnabled()
         assert "16-bit" in panel.hdr_check.toolTip()
+        assert not panel.star_gain_spin.isEnabled()
+        # A disabled checkbox can still be checked programmatically.
+        panel.soft_auto_exposure_check.click()
+        panel.hdr_check.setChecked(True)
+        assert not panel.hdr_check.isChecked() and win._soft_hdr is None
+        assert win._soft_auto is not None
+        win._on_hdr_toggled(True)
+        assert win._soft_hdr is None and win._hdr_stretch is None
+        assert "16-bit" in win._status_rec.text()
     finally:
         shut_window(app, win)
 

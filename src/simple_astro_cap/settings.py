@@ -38,9 +38,11 @@ class AppSettings:
     star_gain: float = 0.0  # 0: not chosen yet; the window suggests one on connect
     # The camera's USB rate control, by camera model: the vendors' controls
     # run in opposite directions (QHY 0 is fastest, ASI 100), so one camera's
-    # value means something else on another. A model not listed keeps the
-    # value its backend connects with.
+    # value means something else on another. Models without an override
+    # use their mode preset or the value their backend connects with.
     usb_traffic: dict[str, float] = field(default_factory=dict)
+    # An ASI678MM manual bandwidth override lasts until the capture mode changes.
+    asi678mm_usb_mode: str = ""
     # RAM budget for frames waiting to be written while recording; absorbs
     # disk stalls. Overflowing it drops frames (counted, never silent).
     record_queue_mb: int = 1024

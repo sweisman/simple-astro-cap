@@ -512,6 +512,11 @@ class CameraPanel(QGroupBox):
         self._apply_hdr_locks()
 
     def _on_hdr_toggled(self, checked: bool) -> None:
+        if checked and self.selected_bit_depth != 16:
+            # A programmatic toggle can bypass the disabled checkbox. Reject
+            # it before it can turn off the user's auto controls.
+            self.display_hdr(False)
+            return
         if checked:
             # HDR is a dual-gain readout: hardware auto gain/exposure would
             # fight it, and binning is a different readout mode.
@@ -608,6 +613,8 @@ class CameraPanel(QGroupBox):
                           else "Needs 16-bit: choose it above before connecting")
         if not self._connected:
             return why
+        if self.hdr_is_software and blocked == "bits":
+            why["star_gain"] = "Requires 16-bit software HDR"
         if blocked == "binning":
             why["hdr"] = "Needs 1x1 binning"
         elif blocked == "auto":
@@ -775,7 +782,7 @@ class CameraPanel(QGroupBox):
         self.hdr_check.setEnabled(
             self._hdr_available and self._connected and not blocked and not self._recording
         )
-        self.star_gain_spin.setEnabled(self._connected and self.hdr_is_software)
+        self.star_gain_spin.setEnabled(self._connected and self.hdr_is_software and blocked != "bits")
         if blocked == "bits":
             self.hdr_check.setToolTip("Requires 16-bit mode (select before connecting)")
         elif blocked == "binning":
