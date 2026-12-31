@@ -37,7 +37,7 @@ Most astronomy camera applications are designed for full astrophotography setups
   - While on, binning, offset and auto-exposure are locked. Gain, Star gain and exposure can still be changed; the gains are then matched again, which takes a second or two
   - Snap and Record start with a fresh pair. The planet frame supplies the capture time. Merged snapshots also store the star frame time in `HdrStarCaptureUnixNs`, with both gains and the fitted ratio.
   - The status bar shows `HDR x<ratio>`. In the session file, `hdr_star_gain` is the starting setting, `hdr_gain_ratio` is the last ratio saved and `hdr_frames_merged` counts successful merges among the frames actually written, after FPS filtering.
-  - Checked gain sequencing with the cap on and the merge on a lit, stationary scene using the QHY5III585M in normal readout mode. For a software-only check use `python run.py --sim-no-hdr`.
+  - Tested on the QHY5III585M in normal readout mode and through the app on the [ZWO ASI678MM](#software-hdr-on-the-asi678mm). For full-resolution HDR on the ASI678MM, try **USB bandwidth 40** if the SDK reports dropped frames. For a software-only check use `python run.py --sim-no-hdr`.
 - **HDR (sensor)** — used instead of software HDR whenever the camera has it: QHY IMX585 bodies (QHY5III585, MiniCam8) with FPGA firmware 24.12.5 or later, which adds the "Linearity HDR" read mode (see the QHY notes below). Checkbox `HDR`, enabled when connected in 16-bit mode with 1x1 binning and hardware auto-exposure/gain off; while it is on, binning, gain, offset and the hardware auto controls are locked (the camera sets gain and offset itself). The read mode can only be chosen when the camera is initialised, so ticking or unticking the checkbox reconnects the camera (about 4 seconds); exposure and region are kept. Applies to view, recordings and snaps; shown as an `HDR` badge in the status bar, `hdr: hardware` in the session `.txt`, and `Hdr=hardware` in snapshot metadata. About 5 fps at full frame on a QHY5III585M. Checked on that camera (FPGA 24-12-6) with `python scripts/hw_check.py hdr`, `hdrpath` and `hdrnative`. Intended for planet-plus-stars fields (e.g. Mars parallax plate solving)
 - **Stretch HDR preview** — on by default under **Display** while either HDR mode is active. The preview automatically lifts shadows while keeping detail in bright objects. Brightness and contrast apply after the stretch. Uncheck it to judge exposure on the linear scale without reconnecting. The histogram, snapshots and recordings always use the original pixels. To see the same faint detail in a saved file, use a stretch in your viewer.
 - **Brightness/contrast controls** — display-only adjustments (keyboard B/C to focus, left/right to adjust)
@@ -225,24 +225,37 @@ The QHY SDK has several quirks that required workarounds:
 
 ## ZWO ASI SDK notes
 
-Measured on an ASI678MM (3840x2160, 12-bit) with SDK 1.41.
+Measured on an ASI678MM (3840×2160, 12-bit) with SDK 1.41. The follow-up capture and software HDR tests used SDK 1.42.
 
-- **USB bandwidth**: Set to 100 at connect, then to the value saved for the camera model, if any (changing it while live view runs has not been tried on this camera). It is a percentage of the full USB rate and the frame rate follows it. Full frame, 8-bit: 100 gives 47 fps (the sensor's limit), 70 gives 34, 40 gives 19. Full frame, 16-bit: 24 fps at 100, 10 at 40. 1920x1080, 16-bit: 85 fps at 100. No frames were dropped at 100 by the camera or the link; it can be changed between live sessions without trouble.
+- **USB bandwidth** defaults to 100% unless a value is saved for the camera model. It can be changed during live view. With SDK 1.41, full-frame 8-bit capture reached 47, 34 and 19 fps at settings of 100, 70 and 40 respectively. Full-frame 16-bit capture reached 24 fps at 100 and 10 fps at 40. A 1920×1080 crop reached 85 fps at 100.
+- **Live capture with SDK 1.42** reached 22 fps at full resolution and 75 fps at 1920×1080 in 16-bit mode. Changing bandwidth from 100 to 40 and back during full-frame capture changed the rate from 22 to 9.4 and back to 22 fps without drops. In 8-bit live view the SDK reported drops at 100. At 60 the app delivered about 28 fps with no new drops during the repeat check. Reconnecting, centered cropping and 2×2 binning also passed.
 - **Hardware binning** (`HardwareBin`) is switched on at connect where the camera has it. 2x2 is done on the sensor and averages: 75 fps at full frame, against 18 fps for the SDK's software 2x2, which also dropped as many frames again. 4x4 is hardware 2x2 followed by software 2x2 (71–75 fps); 3x3 is all software (23–27 fps, with SDK drops in 8-bit). Software stages sum in 8-bit and average in 16-bit. An ROI keeps its region when binned; the start position is in binned pixels, and a hardware-binned frame sits one binned row (2 sensor rows) lower than asked for.
 - **Dark level at high gain**: at gain 300 the 16-bit dark level settles at one of two values about 40 ADU (12-bit) apart after a settings change made while the stream is stopped, and stays there until the next one. Take dark frames in the same run as the frames they calibrate.
 - **Gain**: 0–600. The sensor's high-conversion-gain mode switches on at 182 (`ASIGetLMHGainOffset`): dark noise at 182 is about half that at 181. Out-of-range gain and offset are clamped by the SDK.
 - **Offset**: 0–350, about 4 ADU (12-bit) per step. At 0 or 1 the dark level is clipped at zero.
 - **16-bit output** carries the 12-bit samples in the top bits (steps of 16). `HighSpeedMode` changed neither the frame rate nor the sample depth.
 - **Auto exposure and auto gain** are run by the SDK up to `AutoExpMaxExpMS` and `AutoExpMaxGain`, which this app does not set. The SDK remembers control values between sessions (this camera came up with a 30 s exposure limit), so auto exposure on a dark scene can settle on very long exposures.
+  - Both hardware controls responded independently in 8-bit and 16-bit mode. In a 16-bit crop, hardware auto-exposure raised exposure from 8 to 79.5 ms at gain 100. Auto-gain raised gain from 30 to 222 at 20 ms. Software auto-exposure held at 33.38 ms with a median of 38.3% against the 40% target.
 - **A pulled cable raises no error**: `ASIGetVideoData` only times out, so the app's "NO FRAMES" warning (after 5 s) is what reports it. Control writes then fail with `ERROR_GENERAL_ERROR`. After replugging, refresh, connect and record work without restarting the app.
-- **No HDR mode.**
+
+### Software HDR on the ASI678MM
+
+The ASI678MM has no sensor HDR mode. Select **16-bit** before connecting, turn off hardware auto-exposure and auto-gain, then enable **HDR (software)**. The tests used room light through the 1.25-inch nosepiece with no lens. The brightness gradient across the sensor was enough to check gain matching and highlight clipping.
+
+For full-resolution HDR, start with **USB bandwidth 40** if avoiding drops is the priority. These two runs used the same 5 ms exposure, Gain 30 and Star gain 360. Each recorded seven merged frames to SER in RAM.
+
+| USB bandwidth | Merged frames/s | Raw frames lost by SDK | Host or recording queue losses |
+| --- | ---: | ---: | ---: |
+| 100 (default) | 2.05 | 5 | 0 |
+| 40 | 1.05 | 0 | 0 |
+
+- **Gain matching** gave 44.62× in both runs. An independent estimate from the change in signal between 1 and 5 ms gave 44.19×. The app observed 2–4 frames at the previous gain after a change. It resumed merging after exposure and gain edits, passed through the base frame when the gains were equal and restored manual gain when HDR was switched off.
+- **Highlight preservation** was checked across nine full-resolution pairs at 7.2 ms. Wherever the high-gain input reached 85% of full scale or more, the merged pixel matched the low-gain input exactly.
+- **Recording** preserved all 32 merged frames checked across five SER recordings, pixel for pixel. The HDR PNG also matched the merged frame and included both capture timestamps. Ordinary 8-bit and 16-bit SER and PNG checks passed. Full-resolution 16-bit PNG snapshots took about 8–12 seconds to save on the test machine.
 
 ## Testing needed
 
-- Software HDR on a tracked planet and star field with a wide brightness range
-- Software HDR on the ASI678MM — how its gain changes arrive has not been measured
-- USB bandwidth on the ASI678MM changed while live view runs (the QHY's field is checked: `python scripts/hw_check.py traffic`)
-- ZWO ASI camera (ASI678MM) — image content with the cap off
+- Software HDR on a focused, tracked planet and star field, including the ASI678MM. Check faint stars and bright surface detail in the same frame.
 - Player One camera — backend written, awaiting hardware test (including `POA_HARDWARE_BIN`, switched on at connect)
 - Touptek camera — backend written, awaiting hardware test
 - SER file compatibility with stacking software
